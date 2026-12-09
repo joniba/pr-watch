@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import test from 'node:test';
+
+const sdkPath = process.env.PR_WATCH_SDK_PATH;
+const cliPath = process.env.PR_WATCH_CLI_PATH;
+const exec = promisify(execFile);
+
+async function until(check, timeout = 20_000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (await check()) return;
+    await sleep(50);
+  }
+  assert.fail('Timed out waiting for the real host.');
+}
+
+test('real CLI host runs native slash commands and queues a change behind existing work', {
+  skip: !sdkPath || !cliPath, timeout: 90_000,
+}, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'pr-watch-host-test-'));
+  const dataPath = join(home, 'fixture.json');
+  const callsPath = join(home, 'calls.txt');
+  const url = 'https://dev.azure.com/example-org/sample-project/_git/sample-repo/pullrequest/1';
+  const fixture = {
+    pr: { pullRequestId: 1, title: 'Untrusted fixture PR', status: 'Active', isDraft: false, reviewers: [], lastMergeSourceCommit: { commitId: 'old-head' } },
+    repository: [], threads: [],
+  };
+  await writeFile(dataPath, JSON.stringify(fixture));
+  await writeFile(callsPath, '0');
+  await exec(process.execPath, [fileURLToPath(new URL('../install.mjs', import.meta.url)), '--copilot-home', home, '--update']);
+  const requests = [];
+  let releaseFirst;
+  const firstReply = new Promise(resolve => { releaseFirst = resolve; });
+  const provider = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const request = JSON.parse(Buffer.concat(chunks).toString());
+    requests.push(request);
+    if (requests.length === 1) await firstReply;
+    if (!request.stream) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'fixture-response', object: 'chat.completion', created: 1, model: 'fixture',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'Fixture turn complete.' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }));
+      return;
+    }
+    const chunk = { id: 'fixture-response', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta: { role: 'assistant', content: 'Fixture turn complete.' }, finish_reason: null }] };
+    const end = { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] };
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify(end)}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
+  const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(join(sdkPath, 'index.js')).href);
+  const client = new CopilotClient({
+    mode: 'coding-agent', runtime: RuntimeConnection.forSpawnedStdio({
+      path: cliPath, env: { ...process.env, COPILOT_HOME: home },
+    }),
+    observability: { logLevel: 'error' },
+  });
+  t.after(async () => {
+    releaseFirst();
+    const errors = await client.stop();
+    provider.closeAllConnections();
+    await new Promise(resolve => provider.close(resolve));
+    await rm(home, { recursive: true });
+    assert.deepEqual(errors.map(error => error.message), []);
+  });
+  const options = {
+    name: 'PR Watch fixture',
+    configDirectory: home, workingDirectory: home, enableConfigDiscovery: true,
+    extensions: { enabled: true, sdkPath }, extensionSources: { project: false, plugins: false, session: false },
+    permissions: { onRequest: async () => ({ kind: 'approved' }) },
+    github: { capi: { enabled: false }, fetchManagedSettings: false, telemetryEnabled: false },
+    model: 'fixture/fixture',
+    inference: {
+      providers: [{ name: 'fixture', type: 'openai', baseUrl: `http://127.0.0.1:${provider.address().port}/v1` }],
+      models: [{ id: 'fixture', provider: 'fixture', modelId: 'gpt-4.1', maxContextWindowTokens: 128_000, maxOutputTokens: 1_000 }],
+    },
+    mcp: { servers: { 'fixture-ado': {
+      type: 'stdio', command: process.execPath,
+      args: [fileURLToPath(new URL('fixtures/ado-mcp.mjs', import.meta.url)), dataPath, callsPath],
+      tools: ['*'],
+    } } },
+  };
+  const session = await client.createSession(options);
+  const errors = [];
+  session.on('session.error', event => { errors.push(event.data); });
+  const command = async args => {
+    assert.deepEqual(await session.rpc.commands.execute({ commandName: 'pr-watch', args }), {});
+  };
+  await command('status');
+  assert.equal(await readFile(callsPath, 'utf8'), '0');
+  await session.rpc.mcp.startServer({ serverName: 'fixture-ado' });
+  await command('settings session {"pollIntervalMs":1000,"mcpServer":"fixture-ado"}');
+  await command(`watch-pr ${url} Read the fixture event and acknowledge it.`);
+  const statePath = join(home, 'pr-watch', 'sessions', session.sessionId, 'state.json');
+  let state;
+  await until(async () => {
+    state = JSON.parse(await readFile(statePath, 'utf8'));
+    return state.watches[0]?.checkpoint;
+  });
+  await session.send({ prompt: 'Begin the fixture turn.' });
+  await until(() => requests.length === 1);
+  fixture.pr.lastMergeSourceCommit.commitId = 'new-head';
+  await writeFile(dataPath, JSON.stringify(fixture));
+  await until(async () => {
+    state = JSON.parse(await readFile(statePath, 'utf8'));
+    return state.events[0]?.delivery === 'accepted';
+  });
+  assert.equal(requests.length, 1, 'A PR update must not interrupt the active turn.');
+  releaseFirst();
+  await until(() => requests.some(request => JSON.stringify(request.messages).includes('Read the fixture event and acknowledge it')));
+  const delivered = requests.find(request => JSON.stringify(request.messages).includes('Read the fixture event and acknowledge it'));
+  assert.equal(JSON.stringify(delivered.messages).includes('Untrusted fixture PR'), false);
+  await command(`remove ${state.watches[0].id}`);
+  assert.equal(JSON.parse(await readFile(statePath, 'utf8')).watches.length, 0);
+  assert.deepEqual(errors, []);
+});
