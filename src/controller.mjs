@@ -84,7 +84,7 @@ export function createController({
             return current;
           });
           await report('PR Watch could not confirm notification delivery. Recorded events remain available in /pr-watch events.', 'warning');
-          await log('error', 'notice.uncertain', { code: error.code, watchId: watch.id }, settings);
+          await log('error', 'notice.uncertain', { code: error.code, error, watchId: watch.id }, settings);
           continue;
         }
         throw error;
@@ -151,7 +151,7 @@ export function createController({
         const failures = (health.get(watch.id)?.failures ?? 0) + 1;
         const delay = Math.min(settings.maxRetryIntervalMs, settings.retryIntervalMs * 2 ** Math.min(failures - 1, 20));
         await setHealth(watch, { status: 'retrying', reason: 'Poll failed', failures, nextPoll: now() + delay });
-        await log('error', 'watch.failed', { code: error.code, errorType: error.name, failures, watchId: watch.id }, settings);
+        await log('error', 'watch.failed', { code: error.code, errorType: error.name, error, failures, watchId: watch.id }, settings);
       }
     }
     const current = await state.read();

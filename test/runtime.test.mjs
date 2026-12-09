@@ -37,7 +37,7 @@ async function fixture(t) {
       async callTool({ toolName, arguments: args }) {
         data.calls++;
         if (data.failures-- > 0) throw Object.assign(new Error('Temporary network error'), { code: 'ETIMEDOUT' });
-        if (data.authFailure) return { isError: true, content: [{ type: 'text', text: 'Authentication required' }] };
+        if (data.authFailure) return { isError: true, content: [{ type: 'text', text: 'Authentication required; token=synthetic-fixture-value' }] };
         const value = toolName === 'repo_pull_request_thread' ? []
           : args.action === 'list' ? data.repository : data.pr;
         return { content: [{ type: 'text', text: JSON.stringify(value) }] };
@@ -96,6 +96,8 @@ test('authentication failure blocks repeated live calls until explicit retry', a
   const records = (await readFile(join(status.paths.logs, logs.find(file => file.endsWith('.jsonl'))), 'utf8'))
     .trim().split('\n').map(line => JSON.parse(line));
   assert.ok(records.some(record => record.event === 'watch.failed'));
+  assert.match(JSON.stringify(records), /Authentication required/);
+  assert.doesNotMatch(JSON.stringify(records), /synthetic-fixture-value/);
   f.data.authFailure = false;
   await f.runtime.execute({ action: 'retry', watchId });
   await until(async () => (await f.runtime.execute({ action: 'status' })).watches[0]?.status === 'active');

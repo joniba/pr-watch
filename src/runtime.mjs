@@ -97,7 +97,7 @@ export async function attachPrWatch(session, { home = process.env.COPILOT_HOME ?
         signature, delivery,
         logger: createLogger({
           debug: settings.logLevel === 'debug',
-          fields: ['status', 'code', 'errorType', 'failures', 'changes', 'watchId', 'operationId', 'durationMs', 'attempts', 'changed'],
+          fields: ['status', 'code', 'errorType', 'error', 'failures', 'changes', 'watchId', 'operationId', 'durationMs', 'attempts', 'changed'],
           sinks: [record => { delivery.submit(record); }],
         }),
       };
@@ -132,10 +132,10 @@ export async function attachPrWatch(session, { home = process.env.COPILOT_HOME ?
         },
         nextDelayMs: outcome => outcome.status === 'success' ? outcome.value.delayMs
           : Math.min(baseSettings.maxRetryIntervalMs, baseSettings.retryIntervalMs * 2 ** Math.min(outcome.consecutiveFailures - 1, 20)),
-        onError: error => log('error', 'polling.failed', { code: error.code, errorType: error.name }),
+        onError: error => log('error', 'polling.failed', { code: error.code, errorType: error.name, error }),
       });
       loop.done.catch(error => {
-        void log('error', 'polling.stopped', { code: error.code, errorType: error.name });
+        void log('error', 'polling.stopped', { code: error.code, errorType: error.name, error });
       });
     });
     restarting = operation.then(() => {}, () => {});
@@ -167,12 +167,12 @@ export async function attachPrWatch(session, { home = process.env.COPILOT_HOME ?
             loggers.delete(input.watchId);
           }
           void reschedule().catch(error => {
-            void log('error', 'polling.restart_failed', { code: error.code, errorType: error.name });
+            void log('error', 'polling.restart_failed', { code: error.code, errorType: error.name, error });
           });
         }
         return result;
       } catch (error) {
-        await log('error', 'command.failed', { code: error.code, errorType: error.name });
+        await log('error', 'command.failed', { code: error.code, errorType: error.name, error });
         throw error;
       }
     },
