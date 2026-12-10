@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createController, initialState } from '../src/controller.mjs';
-import { parseCommand } from '../src/commands.mjs';
 
 const url = 'https://dev.azure.com/example-org/sample-project/_git/sample-repo/pullrequest/1';
 const fixture = () => ({
@@ -114,23 +113,25 @@ test('settings inherit live defaults and explicit per-watch values take preceden
   const h = harness();
   const { watchId } = await h.controller.execute({ action: 'watch_pr', url, overrides: { pollIntervalMs: 42_000 } });
   await h.controller.execute({ action: 'settings', scope: 'user', set: { prMessage: 'New default action', pollIntervalMs: 60_000 } });
-  let result = await h.controller.execute({ action: 'settings', scope: 'watch', watchId });
+  let result = await h.controller.execute({ action: 'watch_options', watchId });
   assert.equal(result.effective.pollIntervalMs, 42_000);
   assert.equal(result.effective.prMessage, 'New default action');
-  await h.controller.execute({ action: 'settings', scope: 'watch', watchId, unset: ['pollIntervalMs'] });
-  result = await h.controller.execute({ action: 'settings', scope: 'watch', watchId });
+  await h.controller.execute({ action: 'watch_options', watchId, unset: ['pollIntervalMs'] });
+  result = await h.controller.execute({ action: 'watch_options', watchId });
   assert.equal(result.effective.pollIntervalMs, 60_000);
+  await assert.rejects(h.controller.execute({ action: 'settings', scope: 'watch', watchId }), /user or session/);
 });
 
-test('slash commands accept both watch modes and JSON settings without extra prompts', () => {
-  assert.deepEqual(parseCommand('watch-pr https://example.invalid Review this PR'), {
-    action: 'watch_pr', url: 'https://example.invalid', message: 'Review this PR',
-  });
-  assert.equal(parseCommand('watch-repo https://example.invalid').action, 'watch_repo');
-  assert.deepEqual(parseCommand('settings user {"pollIntervalMs":60000,"prMessage":null}'), {
-    action: 'settings', scope: 'user', set: { pollIntervalMs: 60000 }, unset: ['prMessage'],
-  });
-  assert.deepEqual(parseCommand('settings watch event-1 {"pageSize":25}'), {
-    action: 'settings', scope: 'watch', watchId: 'event-1', set: { pageSize: 25 }, unset: [],
-  });
+test('general settings visibility separates shared defaults from this session and saved watches', async () => {
+  const h = harness();
+  await h.controller.execute({ action: 'settings', scope: 'user', set: { pollIntervalMs: 60_000 } });
+  await h.controller.execute({ action: 'settings', scope: 'session', set: { pollIntervalMs: 30_000 } });
+  const { watchId } = await h.controller.execute({ action: 'watch_pr', url, overrides: { pollIntervalMs: 15_000 } });
+  const shared = await h.controller.execute({ action: 'settings', scope: 'user' });
+  const session = await h.controller.execute({ action: 'settings', watchId });
+  assert.equal(shared.scope, 'user');
+  assert.equal(shared.effective.pollIntervalMs, 60_000);
+  assert.equal(session.scope, 'session');
+  assert.equal(session.effective.pollIntervalMs, 30_000);
+  assert.equal((await h.controller.execute({ action: 'watch_options', watchId })).effective.pollIntervalMs, 15_000);
 });

@@ -161,7 +161,7 @@ export async function attachPrWatch(session, { home = process.env.COPILOT_HOME ?
         const result = await controller.execute(input);
         if (input.action === 'status') result.logging = [...loggers.values()].map(entry => entry.delivery.getHealth());
         if (['watch_pr', 'watch_repo', 'remove', 'retry'].includes(input.action)
-          || (input.action === 'settings' && (Object.keys(input.set ?? {}).length || input.unset?.length))) {
+          || (['settings', 'watch_options'].includes(input.action) && (Object.keys(input.set ?? {}).length || input.unset?.length))) {
           if (input.action === 'remove') {
             loggers.get(input.watchId)?.delivery.close();
             loggers.delete(input.watchId);

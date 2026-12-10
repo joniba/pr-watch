@@ -37,6 +37,8 @@ test('real CLI host runs native slash commands and queues a change behind existi
   await writeFile(callsPath, '0');
   await exec(process.execPath, [fileURLToPath(new URL('../install.mjs', import.meta.url)), '--copilot-home', home, '--update']);
   const requests = [];
+  const menuResponses = [];
+  const forms = [];
   let releaseFirst;
   const firstReply = new Promise(resolve => { releaseFirst = resolve; });
   const provider = createServer(async (req, res) => {
@@ -80,6 +82,19 @@ test('real CLI host runs native slash commands and queues a change behind existi
     configDirectory: home, workingDirectory: home, enableConfigDiscovery: true,
     extensions: { enabled: true, sdkPath }, extensionSources: { project: false, plugins: false, session: false },
     permissions: { onRequest: async () => ({ kind: 'approved' }) },
+    interaction: {
+      onElicitationRequest(context) {
+        forms.push(context);
+        assert.ok(menuResponses.length, 'Unexpected interactive prompt.');
+        const response = menuResponses.shift();
+        if (response === null) return { action: 'cancel' };
+        return {
+          action: 'accept',
+          content: Object.fromEntries(Object.entries(context.requestedSchema.properties)
+            .map(([key, field]) => [key, typeof response === 'number' ? field.enum[response] : response])),
+        };
+      },
+    },
     github: { capi: { enabled: false }, fetchManagedSettings: false, telemetryEnabled: false },
     model: 'fixture/fixture',
     inference: {
@@ -100,9 +115,13 @@ test('real CLI host runs native slash commands and queues a change behind existi
   };
   await command('status');
   assert.equal(await readFile(callsPath, 'utf8'), '0');
+  menuResponses.push(6, 1, 1, 0, '1');
+  await command('');
+  assert.equal(forms.length, 5);
+  await command('settings set session mcp-server fixture-ado');
   await session.rpc.mcp.startServer({ serverName: 'fixture-ado' });
-  await command('settings session {"pollIntervalMs":1000,"mcpServer":"fixture-ado"}');
-  await command(`watch-pr ${url} Read the fixture event and acknowledge it.`);
+  menuResponses.push(0, url, 'Read the fixture event and acknowledge it.');
+  await command('');
   const statePath = join(home, 'pr-watch', 'sessions', session.sessionId, 'state.json');
   let state;
   await until(async () => {
@@ -122,7 +141,12 @@ test('real CLI host runs native slash commands and queues a change behind existi
   await until(() => requests.some(request => JSON.stringify(request.messages).includes('Read the fixture event and acknowledge it')));
   const delivered = requests.find(request => JSON.stringify(request.messages).includes('Read the fixture event and acknowledge it'));
   assert.equal(JSON.stringify(delivered.messages).includes('Untrusted fixture PR'), false);
-  await command(`remove ${state.watches[0].id}`);
+  menuResponses.push(4, 0);
+  await command('');
   assert.equal(JSON.parse(await readFile(statePath, 'utf8')).watches.length, 0);
+  const before = await readFile(statePath, 'utf8');
+  menuResponses.push(null);
+  await command('');
+  assert.equal(await readFile(statePath, 'utf8'), before);
   assert.deepEqual(errors, []);
 });

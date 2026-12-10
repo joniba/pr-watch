@@ -236,13 +236,16 @@ export function createController({
         remaining: data.events.filter(batch => !batch.read && !ids.has(batch.id)).length,
       };
     }
-    if (input.action === 'settings') {
+    if (input.action === 'settings' || input.action === 'watch_options') {
       const set = input.set ?? {};
       const unset = input.unset ?? [];
       validateSettings(set);
       for (const key of unset) if (!Object.hasOwn(defaults, key)) throw new TypeError(`Unknown setting: ${key}.`);
-      const scope = input.scope ?? 'session';
-      if (!['user', 'session', 'watch'].includes(scope)) throw new TypeError('Settings scope must be user, session, or watch.');
+      const scope = input.action === 'watch_options' ? 'watch' : input.scope ?? 'session';
+      if (input.action === 'settings' && !['user', 'session'].includes(scope)) {
+        throw new TypeError('Settings scope must be user or session. Use watch_options to change a saved watch.');
+      }
+      if (scope === 'watch' && !input.watchId) throw new TypeError('A saved watch identifier is required for watch_options.');
       if (Object.keys(set).length || unset.length) {
         if (scope === 'user') await userSettings.update(set, unset);
         else await state.update(current => {
@@ -258,11 +261,13 @@ export function createController({
         for (const entry of health.values()) entry.nextPoll = 0;
       }
       const data = await state.read();
-      const watch = input.watchId ? data.watches.find(item => item.id === input.watchId) : undefined;
-      if (input.watchId && !watch) throw new Error('Watch not found.');
+      const watch = scope === 'watch' ? data.watches.find(item => item.id === input.watchId) : undefined;
+      if (scope === 'watch' && !watch) throw new Error('Watch not found.');
+      const global = await userSettings.read();
       return {
-        effective: settingsFor(watch, data, await userSettings.read()),
-        overrides: scope === 'user' ? await userSettings.read() : watch?.overrides ?? data.settings,
+        scope,
+        effective: scope === 'user' ? resolveScopedSettings({ defaults, global }).value : settingsFor(watch, data, global),
+        overrides: scope === 'user' ? global : watch?.overrides ?? data.settings,
       };
     }
     throw new TypeError('Unknown PR Watch action.');

@@ -1,14 +1,23 @@
 {
   "name": "pr-watch",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Small Azure DevOps pull request watcher for Copilot CLI",
   "type": "module",
   "license": "MIT",
-  "engines": { "node": ">=22" },
-  "bin": { "pr-watch": "install.mjs" },
-  "files": ["install.mjs", "src", "README.md", "LICENSE"],
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "pr-watch": "install.mjs"
+  },
+  "files": [
+    "install.mjs",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
   "dependencies": {
-    "copilot-extension-utils": "git+https://github.com/joniba/copilot-extension-utils.git#feat/session-runtime-helpers"
+    "copilot-extension-utils": "git+https://github.com/joniba/copilot-extension-utils.git#feat/interactive-commands"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",

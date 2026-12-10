@@ -25,13 +25,23 @@ connection state and the absolute paths to settings, state, and diagnostic logs.
 
 ## Watch
 
+Run `/pr-watch` without arguments to open the interactive action menu. It guides
+you through adding a watch, viewing status or activity, changing general
+settings, stopping a watch, and retrying one. Saved watches are selected by their
+PR or repository URL; there is no need to copy an identifier.
+
 ```text
+/pr-watch help
 /pr-watch watch-pr https://dev.azure.com/example-org/sample-project/_git/sample-repo/pullrequest/42 Review the recorded changes and report findings here.
 /pr-watch watch-repo https://dev.azure.com/example-org/sample-project/_git/sample-repo Review newly published PRs and report findings here.
 /pr-watch status
 /pr-watch events
 /pr-watch remove <watch-id>
 ```
+
+Explicit help lists each command separately with a description. For inline
+commands, a watch ID identifies a saved watch in this session; `status` lists
+those IDs alongside their URLs.
 
 The two modes work independently or together:
 
@@ -57,33 +67,45 @@ stops polling.
 
 ## Settings
 
-All application defaults are defined in one settings module. Precedence is
-**built-in defaults, user settings, session settings, then per-watch overrides**.
-Overrides are optional; changing a default affects watches that inherit it.
+General settings apply to all sessions (`user`) or to the watches in this session
+(`session`). `/pr-watch settings` displays the current session's effective
+settings and saved overrides as JSON. JSON is output only; changes use individual
+setting commands or the action menu.
 
 ```text
 /pr-watch settings
-/pr-watch settings user {"pollIntervalMs":300000}
-/pr-watch settings session {"repoMessage":"Read the new PR events and review each PR."}
-/pr-watch settings watch <watch-id> {"pollIntervalMs":600000}
-/pr-watch settings watch <watch-id> {"pollIntervalMs":null}
+/pr-watch settings show user
+/pr-watch settings set user poll-interval 300
+/pr-watch settings set session repo-message Read the new PR events and review each PR.
+/pr-watch settings set session events comments,reviews,commits,lifecycle
+/pr-watch settings reset session poll-interval
 ```
 
-`null` removes an override and restores inheritance. JSONC user settings preserve
-comments. The `pr_watch` tool exposes the same settings operations.
+Intervals in commands are whole **seconds**. `reset` removes the selected
+override: session settings then inherit the user value, and user settings fall
+back to the built-in default. JSONC user settings preserve comments.
 
-| Setting | Default |
-| --- | --- |
-| `pollIntervalMs` | `300000` (five minutes) |
-| `retryIntervalMs`, `maxRetryIntervalMs` | `15000`, `300000` |
-| `mcpServer` | `ado-remote` |
-| `prMessage`, `repoMessage` | Read pending events and summarize the update/new PR |
-| `events` | `comments`, `reviews`, `commits`, `lifecycle` |
-| `pageSize` | `100` |
-| `logLevel`, `logMaxBytes`, `logBackups` | `info`, `2097152`, `3` |
-| `historyLimit`, `eventBatchSize` | `100` read batches retained, `20` batches per read |
+Precedence remains **built-in defaults, user settings, session settings, then
+saved watch options**. Creating a watch with a message sets that watch's message,
+not a general setting. The `pr_watch` tool's `watch_options` action manages
+individual saved-watch options separately; `settings` accepts only user and
+session scopes. Existing saved watches and options are preserved.
 
-Time intervals must be between one second and 2,147,483,647 milliseconds. The server name is configurable
+Run `/pr-watch help` for all setting names and value descriptions:
+
+| Command setting | Stored setting | Default |
+| --- | --- | --- |
+| `poll-interval` | `pollIntervalMs` | 300 seconds (five minutes) |
+| `retry-interval`, `max-retry-interval` | `retryIntervalMs`, `maxRetryIntervalMs` | 15, 300 seconds |
+| `mcp-server` | `mcpServer` | `ado-remote` |
+| `pr-message`, `repo-message` | `prMessage`, `repoMessage` | Read pending events and summarize the update/new PR |
+| `events` | `events` | `comments,reviews,commits,lifecycle`; accepts `all` or `none` |
+| `page-size` | `pageSize` | `100` |
+| `log-level`, `log-max-bytes`, `log-backups` | `logLevel`, `logMaxBytes`, `logBackups` | `info`, `2097152`, `3` |
+| `history-limit`, `event-batch-size` | `historyLimit`, `eventBatchSize` | 100 read batches retained, 20 batches per read |
+
+Command intervals must be from 1 to 2,147,483 seconds; stored JSON uses milliseconds.
+The server name is configurable
 because MCP configuration names are chosen by the user. The supported tool
 contract is the official hosted Azure DevOps MCP's `repo_pull_request` and
 `repo_pull_request_thread` tools with their `action` operations.
