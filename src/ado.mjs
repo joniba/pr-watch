@@ -1,5 +1,6 @@
 export const setupUrl = 'https://learn.microsoft.com/en-us/azure/devops/mcp-server/remote-mcp-server';
 export const unavailableMessage = `\u{1f534} PR Watch is not running: Azure DevOps MCP is unavailable. Setup guide: ${setupUrl}`;
+export const authPausedMessage = '\u{1f534} PR Watch is paused: Azure DevOps MCP authentication expired. It will re-check automatically and resume once Azure DevOps is signed in.';
 
 function payload(result) {
   if (result?.structuredContent !== undefined) return result.structuredContent;
@@ -16,7 +17,7 @@ export function isAuthenticationError(error) {
       current.message,
       ...(Array.isArray(current.content) ? current.content.filter(item => item.type === 'text').map(item => item.text) : []),
     ].filter(value => typeof value === 'string').join(' ');
-    if (/\b(unauthorized|authentication required|sign[\s-]?in|login required|invalid_token|AADSTS\d+|token.{0,30}expired|oauth)\b/i.test(message)) return true;
+    if (/\b(unauthorized|authentication (?:required|failed)|sign[\s-]?in|login required|invalid_token|AADSTS\d+|token.{0,30}expired|oauth)\b/i.test(message)) return true;
   }
   return false;
 }

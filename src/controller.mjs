@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { resolveScopedSettings } from 'copilot-extension-utils/settings/scope';
-import { createAdoReader, parseTarget, unavailableMessage } from './ado.mjs';
+import { authPausedMessage, createAdoReader, isAuthenticationError, parseTarget, unavailableMessage } from './ado.mjs';
 import { defaults, validateSettings } from './settings.mjs';
-import { detectChanges, requiredTools } from './events.mjs';
+import { detectChanges } from './events.mjs';
+
+const DEFAULT_WARNING_GRACE_MS = 120_000;
+const MAX_TIMER_MS = 2_147_483_647;
+const ALL_ADO_TOOLS = ['repo_pull_request', 'repo_pull_request_thread'];
 
 export function initialState() {
   return { schemaVersion: 1, settings: {}, watches: [], events: [] };
@@ -22,12 +26,21 @@ export function validateState(state) {
   }
 }
 
+function availabilityReason(availability) {
+  return availability.connectionStatus ?? availability.status;
+}
+
+function warningForReason(reason) {
+  return reason === 'needs-auth' ? authPausedMessage : unavailableMessage;
+}
+
 export function createController({
   state, userSettings, createMcpClient, notifier, report, log,
-  now = Date.now, newId = randomUUID, paths = {},
+  now = Date.now, newId = randomUUID, paths = {}, warningGraceMs = DEFAULT_WARNING_GRACE_MS,
 }) {
   const health = new Map();
   const clients = new Map();
+  const serverNotices = new Map();
   let configurationRevision = 0;
 
   function settingsFor(watch, data, global) {
@@ -38,23 +51,65 @@ export function createController({
     }).value;
   }
 
-  function clientFor(watch, settings) {
-    const tools = requiredTools(watch.kind, settings);
-    const key = JSON.stringify([settings.mcpServer, tools]);
-    if (!clients.has(key)) clients.set(key, createMcpClient(settings.mcpServer, tools));
-    return clients.get(key);
+  function clientFor(settings) {
+    if (!clients.has(settings.mcpServer)) {
+      clients.set(settings.mcpServer, createMcpClient(settings.mcpServer, ALL_ADO_TOOLS));
+    }
+    return clients.get(settings.mcpServer);
   }
 
-  async function setHealth(watch, update) {
+  function noticeFor(serverName) {
+    if (!serverNotices.has(serverName)) {
+      serverNotices.set(serverName, { unhealthySince: null, announcedKind: null });
+    }
+    return serverNotices.get(serverName);
+  }
+
+  async function reportServerHealthy(serverName) {
+    const notice = serverNotices.get(serverName);
+    if (!notice) return;
+    const wasAnnounced = notice.announcedKind !== null;
+    notice.unhealthySince = null;
+    notice.announcedKind = null;
+    if (wasAnnounced) await report('PR Watch resumed.', 'info');
+  }
+
+  async function reportServerIssue(serverName, kind, message, immediate = false) {
+    const notice = noticeFor(serverName);
+    notice.unhealthySince ??= now();
+    if (!immediate && now() - notice.unhealthySince < warningGraceMs) return;
+    if (notice.announcedKind === kind) return;
+    notice.announcedKind = kind;
+    await report(message, 'warning');
+  }
+
+  async function recordUnavailable(watch, settings, availability, { fromCall = false } = {}) {
     const before = health.get(watch.id);
-    const after = { ...before, ...update };
-    health.set(watch.id, after);
-    if (before?.status !== after.status || before?.reason !== after.reason) {
-      if (after.status === 'waiting') await report(unavailableMessage, 'warning');
-      else if (after.status === 'retrying') await report('PR Watch encountered an error; it will retry. See /pr-watch status.', 'warning');
-      else if (after.status === 'active' && ['waiting', 'retrying'].includes(before?.status)) {
-        await report('PR Watch resumed.', 'info');
-      }
+    const reason = availabilityReason(availability);
+    const nextPoll = availability.retryAt
+      ?? (availability.probeInFlight ? now() + settings.retryIntervalMs : now() + settings.pollIntervalMs);
+    health.set(watch.id, {
+      ...before,
+      status: 'waiting',
+      reason,
+      failures: availability.authFailures ?? 0,
+      nextPoll,
+      server: settings.mcpServer,
+    });
+    const isConfigIssue = availability.status === 'not-configured' || availability.status === 'disabled';
+    if (isConfigIssue) {
+      await reportServerIssue(settings.mcpServer, 'config', unavailableMessage, true);
+    } else if (reason === 'needs-auth') {
+      await reportServerIssue(settings.mcpServer, 'auth', authPausedMessage, (availability.authFailures ?? 0) >= 2);
+    } else {
+      await reportServerIssue(settings.mcpServer, 'unavailable', unavailableMessage, false);
+    }
+    if (!fromCall && (before?.status !== 'waiting' || before?.reason !== reason)) {
+      await log('warn', 'mcp.waiting', {
+        status: availability.status, reason,
+        ...(availability.retryAt ? { retryAt: new Date(availability.retryAt).toISOString() } : {}),
+        watchId: watch.id,
+      }, settings);
     }
   }
 
@@ -101,17 +156,13 @@ export function createController({
       signal?.throwIfAborted();
       if ((health.get(watch.id)?.nextPoll ?? 0) > now()) continue;
       const settings = settingsFor(watch, data, global);
-      const client = clientFor(watch, settings);
+      const client = clientFor(settings);
       const revision = configurationRevision;
       try {
         if (!readiness.has(client)) readiness.set(client, await client.checkAvailability({ signal }));
         const available = readiness.get(client);
         if (available.status !== 'ready') {
-          await setHealth(watch, {
-            status: 'waiting', reason: available.status, failures: 0,
-            nextPoll: now() + settings.pollIntervalMs,
-          });
-          await log('warn', 'mcp.waiting', { status: available.status, watchId: watch.id }, settings);
+          await recordUnavailable(watch, settings, available);
           continue;
         }
         const reader = createAdoReader(client.callTool);
@@ -141,34 +192,86 @@ export function createController({
         }
         signal?.throwIfAborted();
         await sendPending(watch, signal, settings);
-        await setHealth(watch, {
+        health.set(watch.id, {
           status: 'active', reason: undefined, failures: 0, lastSuccess: timestamp,
-          nextPoll: now() + settings.pollIntervalMs,
+          nextPoll: now() + settings.pollIntervalMs, server: settings.mcpServer,
         });
+        await reportServerHealthy(settings.mcpServer);
         await log('debug', 'watch.polled', { changes: changes.events.length, watchId: watch.id }, settings);
       } catch (error) {
         if (signal?.aborted) throw error;
+        const available = error.code === 'ERR_MCP_UNAVAILABLE' && error.availability
+          ? error.availability
+          : isAuthenticationError(error) ? await client.checkAvailability({ signal }) : null;
+        if (available && available.status !== 'ready') {
+          readiness.set(client, available);
+          await recordUnavailable(watch, settings, available, { fromCall: true });
+          await log('error', 'watch.failed', {
+            code: error.code, errorType: error.name, error,
+            reason: availabilityReason(available),
+            failures: available.authFailures ?? 1,
+            ...(available.retryAt ? { retryAt: new Date(available.retryAt).toISOString() } : {}),
+            watchId: watch.id,
+          }, settings);
+          continue;
+        }
         const failures = (health.get(watch.id)?.failures ?? 0) + 1;
         const delay = Math.min(settings.maxRetryIntervalMs, settings.retryIntervalMs * 2 ** Math.min(failures - 1, 20));
-        await setHealth(watch, { status: 'retrying', reason: 'Poll failed', failures, nextPoll: now() + delay });
+        health.set(watch.id, {
+          ...health.get(watch.id),
+          status: 'retrying', reason: 'Poll failed', failures, nextPoll: now() + delay, server: settings.mcpServer,
+        });
+        await reportServerIssue(
+          settings.mcpServer, 'error',
+          'PR Watch encountered persistent errors; it will keep retrying. See /pr-watch status.', false,
+        );
         await log('error', 'watch.failed', { code: error.code, errorType: error.name, error, failures, watchId: watch.id }, settings);
       }
     }
     const current = await state.read();
     const due = current.watches.map(watch => health.get(watch.id)?.nextPoll ?? now());
-    return { empty: due.length === 0, delayMs: Math.max(1, Math.min(...due) - now()) };
+    return { empty: due.length === 0, delayMs: Math.min(MAX_TIMER_MS, Math.max(1, Math.min(...due) - now())) };
+  }
+
+  function notifyServerAvailable(serverName) {
+    const client = clients.get(serverName);
+    if (!client) return false;
+    let woke = false;
+    for (const entry of health.values()) {
+      if (entry.server === serverName && (entry.status === 'waiting' || entry.status === 'retrying')) {
+        entry.nextPoll = 0;
+        woke = true;
+      }
+    }
+    if (!woke) return false;
+    client.resetAuthenticationBlock();
+    return true;
   }
 
   async function status() {
     const data = await state.read();
     return {
-      watches: data.watches.map(watch => ({
-        id: watch.id, kind: watch.kind, url: watch.target.url,
-        lastSuccess: watch.lastSuccess, ...(health.get(watch.id) ?? { status: 'starting' }),
-      })),
+      watches: data.watches.map(watch => {
+        const { server: _server, ...entry } = health.get(watch.id) ?? { status: 'starting' };
+        return {
+          id: watch.id, kind: watch.kind, url: watch.target.url,
+          lastSuccess: watch.lastSuccess, ...entry,
+        };
+      }),
       pendingEvents: data.events.filter(entry => !entry.read).length,
       paths,
     };
+  }
+
+  function requireWatchId(watchId, action) {
+    if (typeof watchId !== 'string' || !watchId.trim()) {
+      throw new TypeError(`A saved watch identifier (watchId) is required for ${action}. Run status to list saved watch IDs.`);
+    }
+    return watchId;
+  }
+
+  function watchNotFound(watchId) {
+    return new TypeError(`Watch not found: ${watchId}. Run status to list saved watch IDs.`);
   }
 
   async function execute(input) {
@@ -192,33 +295,62 @@ export function createController({
         return current;
       });
       const settings = settingsFor(watch, data, await userSettings.read());
-      const availability = await clientFor(watch, settings).checkAvailability();
-      await setHealth(watch, {
-        status: availability.status === 'ready' ? 'starting' : 'waiting',
-        reason: availability.status === 'ready' ? undefined : availability.status, nextPoll: 0,
+      const availability = await clientFor(settings).checkAvailability();
+      if (availability.status === 'ready') {
+        health.set(watch.id, { status: 'starting', reason: undefined, nextPoll: 0, server: settings.mcpServer });
+        return { watchId: watch.id, status: 'starting' };
+      }
+      const reason = availabilityReason(availability);
+      const warning = warningForReason(reason);
+      health.set(watch.id, {
+        status: 'waiting', reason, failures: availability.authFailures ?? 0,
+        nextPoll: availability.retryAt ?? 0, server: settings.mcpServer,
       });
+      if (availability.status === 'not-configured' || availability.status === 'disabled') {
+        await reportServerIssue(settings.mcpServer, 'config', unavailableMessage, true);
+      } else if (reason === 'needs-auth' && (availability.authFailures ?? 0) >= 2) {
+        await reportServerIssue(settings.mcpServer, 'auth', authPausedMessage, true);
+      }
       return {
-        watchId: watch.id, status: health.get(watch.id).status,
-        ...(availability.status === 'ready' ? {} : { warning: unavailableMessage, reason: availability.status }),
+        watchId: watch.id, status: 'waiting', reason, warning,
+        ...(availability.retryAt ? { retryAt: availability.retryAt } : {}),
       };
     }
     if (input.action === 'remove') {
+      const watchId = requireWatchId(input.watchId, 'remove');
       await state.update(current => {
-        if (!current.watches.some(watch => watch.id === input.watchId)) throw new Error('Watch not found.');
-        current.watches = current.watches.filter(watch => watch.id !== input.watchId);
+        if (!current.watches.some(watch => watch.id === watchId)) throw watchNotFound(watchId);
+        current.watches = current.watches.filter(watch => watch.id !== watchId);
         return current;
       });
-      health.delete(input.watchId);
-      return { removed: input.watchId };
+      const removedHealth = health.get(watchId);
+      health.delete(watchId);
+      if (removedHealth?.server && ![...health.values()].some(entry => entry.server === removedHealth.server)) {
+        serverNotices.delete(removedHealth.server);
+      }
+      return { removed: watchId };
     }
     if (input.action === 'retry') {
       const data = await state.read();
-      const watch = data.watches.find(item => item.id === input.watchId);
-      if (!watch) throw new Error('Watch not found.');
-      const settings = settingsFor(watch, data, await userSettings.read());
-      clientFor(watch, settings).resetAuthenticationBlock();
-      health.set(watch.id, { status: 'starting', nextPoll: 0 });
-      return { watchId: watch.id, status: 'starting' };
+      const global = await userSettings.read();
+      if (input.watchId !== undefined) {
+        const watchId = requireWatchId(input.watchId, 'retry');
+        const watch = data.watches.find(item => item.id === watchId);
+        if (!watch) throw watchNotFound(watchId);
+        const settings = settingsFor(watch, data, global);
+        clientFor(settings).resetAuthenticationBlock();
+        health.set(watch.id, { status: 'starting', nextPoll: 0, server: settings.mcpServer });
+        return { watchId: watch.id, status: 'starting' };
+      }
+      if (data.watches.length === 0) return { retried: [], message: 'No watches are saved in this session.' };
+      const targets = data.watches.filter(watch => ['waiting', 'retrying'].includes(health.get(watch.id)?.status));
+      if (targets.length === 0) return { retried: [], message: 'No paused or retrying watches to retry.' };
+      for (const watch of targets) {
+        const settings = settingsFor(watch, data, global);
+        clientFor(settings).resetAuthenticationBlock();
+        health.set(watch.id, { status: 'starting', nextPoll: 0, server: settings.mcpServer });
+      }
+      return { retried: targets.map(watch => watch.id), status: 'starting' };
     }
     if (input.action === 'events') {
       const data = await state.read();
@@ -245,12 +377,12 @@ export function createController({
       if (input.action === 'settings' && !['user', 'session'].includes(scope)) {
         throw new TypeError('Settings scope must be user or session. Use watch_options to change a saved watch.');
       }
-      if (scope === 'watch' && !input.watchId) throw new TypeError('A saved watch identifier is required for watch_options.');
+      if (scope === 'watch') requireWatchId(input.watchId, 'watch_options');
       if (Object.keys(set).length || unset.length) {
         if (scope === 'user') await userSettings.update(set, unset);
         else await state.update(current => {
           const watch = scope === 'watch' ? current.watches.find(item => item.id === input.watchId) : undefined;
-          if (scope === 'watch' && !watch) throw new Error('Watch not found.');
+          if (scope === 'watch' && !watch) throw watchNotFound(input.watchId);
           const selected = watch ? watch.overrides : current.settings;
           Object.assign(selected, set);
           for (const key of unset) delete selected[key];
@@ -262,7 +394,7 @@ export function createController({
       }
       const data = await state.read();
       const watch = scope === 'watch' ? data.watches.find(item => item.id === input.watchId) : undefined;
-      if (scope === 'watch' && !watch) throw new Error('Watch not found.');
+      if (scope === 'watch' && !watch) throw watchNotFound(input.watchId);
       const global = await userSettings.read();
       return {
         scope,
@@ -273,5 +405,5 @@ export function createController({
     throw new TypeError('Unknown PR Watch action.');
   }
 
-  return { execute, poll };
+  return { execute, poll, notifyServerAvailable };
 }

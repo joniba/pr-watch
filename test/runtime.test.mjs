@@ -17,8 +17,9 @@ async function until(check, timeout = 15_000) {
   assert.fail('Timed out waiting for the runtime.');
 }
 
-async function fixture(t) {
+async function fixture(t, runtimeOptions = {}) {
   const home = await mkdtemp(join(tmpdir(), 'pr-watch-test-'));
+  const listeners = new Map();
   const data = {
     connected: true, calls: 0, authFailure: false, failures: 0,
     pr: { pullRequestId: 1, title: 'External PR', status: 'Active', isDraft: false, reviewers: [], lastMergeSourceCommit: { commitId: 'old-head' } },
@@ -29,6 +30,14 @@ async function fixture(t) {
     sessionId: 'fixture-session',
     async log(message, options) { data.timeline.push({ message, ...options }); },
     async send(message) { data.notices.push(message); return `message-${data.notices.length}`; },
+    on(eventType, handler) {
+      if (!listeners.has(eventType)) listeners.set(eventType, new Set());
+      listeners.get(eventType).add(handler);
+      return () => { listeners.get(eventType)?.delete(handler); };
+    },
+    emit(eventType, eventData) {
+      for (const handler of listeners.get(eventType) ?? []) handler({ type: eventType, data: eventData });
+    },
     rpc: { mcp: {
       async listConfigured() {
         return { servers: [{ name: 'ado-remote', enabled: true, live: { status: data.connected ? 'connected' : 'failed', toolsLoaded: true } }] };
@@ -37,14 +46,14 @@ async function fixture(t) {
       async callTool({ toolName, arguments: args }) {
         data.calls++;
         if (data.failures-- > 0) throw Object.assign(new Error('Temporary network error'), { code: 'ETIMEDOUT' });
-        if (data.authFailure) return { isError: true, content: [{ type: 'text', text: 'Authentication required; token=synthetic-fixture-value' }] };
+        if (data.authFailure) return { isError: true, content: [{ type: 'text', text: 'Authentication failed: your access token has expired; token=synthetic-fixture-value' }] };
         const value = toolName === 'repo_pull_request_thread' ? []
-          : args.action === 'list' ? data.repository : data.pr;
+          : args.action === 'list' ? data.repository : { ...data.pr, pullRequestId: args.pullRequestId ?? data.pr.pullRequestId };
         return { content: [{ type: 'text', text: JSON.stringify(value) }] };
       },
     } },
   };
-  let runtime = await attachPrWatch(session, { home });
+  let runtime = await attachPrWatch(session, { home, ...runtimeOptions });
   t.after(async () => { await runtime.close(); await rm(home, { recursive: true }); });
   await runtime.execute({
     action: 'settings', scope: 'session',
@@ -53,7 +62,7 @@ async function fixture(t) {
   return {
     data, home, session,
     get runtime() { return runtime; },
-    async restore() { await runtime.close(); runtime = await attachPrWatch(session, { home }); },
+    async restore() { await runtime.close(); runtime = await attachPrWatch(session, { home, ...runtimeOptions }); },
   };
 }
 
@@ -82,25 +91,67 @@ test('real utility wiring stays idle, queues one change, restores state, and avo
   await until(async () => (await f.runtime.execute({ action: 'status' })).watches.length === 0);
 });
 
-test('authentication failure blocks repeated live calls until explicit retry', async t => {
-  const f = await fixture(t);
+test('authentication failure backs off, heals silently after cooldown, redacts logs, and wakes immediately on session recovery', async t => {
+  const f = await fixture(t, { authBackoffMs: [1_500, 3_000] });
   f.data.authFailure = true;
-  const { watchId } = await f.runtime.execute({ action: 'watch_pr', url });
+  await f.runtime.execute({ action: 'watch_pr', url });
   await until(() => f.data.calls === 1);
-  await sleep(2_200);
-  assert.equal(f.data.calls, 1);
-  const status = await f.runtime.execute({ action: 'status' });
-  assert.equal(status.watches[0].status, 'waiting');
-  const logs = await readdir(status.paths.logs);
-  assert.ok(logs.some(file => file.endsWith('.jsonl')));
-  const records = (await readFile(join(status.paths.logs, logs.find(file => file.endsWith('.jsonl'))), 'utf8'))
+  const waiting = await f.runtime.execute({ action: 'status' });
+  assert.equal(waiting.watches[0].status, 'waiting');
+  assert.equal(waiting.watches[0].reason, 'needs-auth');
+  assert.equal(f.data.timeline.length, 0);
+
+  // Automatic self-healing after the first cooldown without manual retry or timeline spam.
+  f.data.authFailure = false;
+  await until(async () => (await f.runtime.execute({ action: 'status' })).watches[0]?.status === 'active');
+  assert.equal(f.data.timeline.length, 0);
+
+  const logs = await readdir(waiting.paths.logs);
+  const watchLog = logs.find(file => file.endsWith('.jsonl') && file !== 'session.jsonl');
+  assert.ok(watchLog);
+  const records = (await readFile(join(waiting.paths.logs, watchLog), 'utf8'))
     .trim().split('\n').map(line => JSON.parse(line));
   assert.ok(records.some(record => record.event === 'watch.failed'));
-  assert.match(JSON.stringify(records), /Authentication required/);
+  assert.match(JSON.stringify(records), /access token has expired/);
   assert.doesNotMatch(JSON.stringify(records), /synthetic-fixture-value/);
+});
+
+test('long auth cooldown wakes immediately when the owning session succeeds on ado-remote or completes OAuth', async t => {
+  const f = await fixture(t, { authBackoffMs: [60_000, 300_000] });
+  f.data.authFailure = true;
+  await f.runtime.execute({ action: 'watch_pr', url });
+  await until(() => f.data.calls === 1);
+  await sleep(1_200);
+  assert.equal(f.data.calls, 1);
+
+  // Simulate owning session successfully calling an ado-remote tool (no disconnect observed).
   f.data.authFailure = false;
-  await f.runtime.execute({ action: 'retry', watchId });
+  f.session.emit('tool.execution_start', { toolCallId: 'call-1', mcpConfigServerName: 'ado-remote' });
+  f.session.emit('tool.execution_complete', { toolCallId: 'call-1', success: true });
   await until(async () => (await f.runtime.execute({ action: 'status' })).watches[0]?.status === 'active');
+
+  // Verify mcp.oauth_completed also wakes a paused watch immediately.
+  f.data.authFailure = true;
+  await until(async () => (await f.runtime.execute({ action: 'status' })).watches[0]?.status === 'waiting');
+  f.data.authFailure = false;
+  f.session.emit('mcp.oauth_required', { requestId: 'req-1', serverName: 'ado-remote' });
+  f.session.emit('mcp.oauth_completed', { requestId: 'req-1', outcome: 'token' });
+  await until(async () => (await f.runtime.execute({ action: 'status' })).watches[0]?.status === 'active');
+});
+
+test('concurrent watch creation and status reads coordinate without Windows EPERM or orphaned temp files', async t => {
+  const f = await fixture(t);
+  const base = 'https://dev.azure.com/example-org/sample-project/_git/sample-repo/pullrequest/';
+  const operations = [];
+  for (let index = 1; index <= 16; index++) {
+    operations.push(f.runtime.execute({ action: 'watch_pr', url: `${base}${index}` }));
+    operations.push(f.runtime.execute({ action: 'status' }));
+  }
+  await Promise.all(operations);
+  const finalStatus = await f.runtime.execute({ action: 'status' });
+  assert.equal(finalStatus.watches.length, 16);
+  const files = await readdir(join(f.home, 'pr-watch', 'sessions', f.session.sessionId));
+  assert.equal(files.some(name => name.endsWith('.tmp')), false);
 });
 
 test('repository publication and individual PR watching work together through the MCP adapter', async t => {

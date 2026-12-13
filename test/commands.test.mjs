@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseCommand, settingDefinitions, slashCommand, usage } from '../src/commands.mjs';
+import { formatResult, nativeTool, parseCommand, settingDefinitions, slashCommand, usage } from '../src/commands.mjs';
 import { defaults } from '../src/settings.mjs';
 
 const url = 'https://dev.azure.com/example-org/sample-project/_git/sample-repo/pullrequest/1';
@@ -94,4 +94,40 @@ test('help describes each operation separately and cancellation never changes se
   await noninteractive.run('');
   assert.equal(noninteractive.prompts.length, 0);
   assert.equal(noninteractive.logs[0], usage);
+});
+
+test('retry supports optional watchId, wizard offers retry-all, and waiting results retain watchId', async () => {
+  assert.deepEqual(parseCommand('retry'), { action: 'retry' });
+  assert.deepEqual(parseCommand('retry watch-1'), { action: 'retry', watchId: 'watch-1' });
+  const waiting = { watchId: 'w-1', status: 'waiting', reason: 'needs-auth', warning: 'Paused for auth.' };
+  assert.deepEqual(JSON.parse(formatResult(waiting)), waiting);
+
+  const calls = [], prompts = [], logs = [];
+  const selections = [5, 0];
+  const session = {
+    sessionId: 'retry-wizard', capabilities: { ui: { elicitation: true } },
+    ui: {
+      async select(prompt, choices) { prompts.push({ prompt, choices }); return choices[selections.shift()]; },
+      async input() { return null; },
+    },
+    async log(message) { logs.push(message); },
+  };
+  const command = slashCommand(() => session, async input => {
+    calls.push(input);
+    if (input.action === 'status') return { watches: [{ id: 'w-1', kind: 'pr', url, status: 'waiting' }] };
+    if (input.action === 'watch_pr') return waiting;
+    return { retried: ['w-1'], status: 'starting' };
+  });
+  await command.handler({ sessionId: session.sessionId, args: '' });
+  assert.match(prompts[1].choices[0], /All paused watches/);
+  assert.deepEqual(calls.at(-1), { action: 'retry' });
+
+  await command.handler({ sessionId: session.sessionId, args: `watch-pr ${url}` });
+  assert.match(logs.at(-1), /Paused for auth\./);
+  assert.match(logs.at(-1), /Saved watch w-1 \(status: waiting\)/);
+
+  const tool = nativeTool(async () => waiting);
+  const toolResult = await tool.handler({ action: 'watch_pr', url });
+  assert.equal(toolResult.resultType, 'success');
+  assert.deepEqual(JSON.parse(toolResult.textResultForLlm), waiting);
 });

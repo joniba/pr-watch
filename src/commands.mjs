@@ -59,7 +59,7 @@ export const usage = [
     { syntax: 'status', description: 'List this session\'s watches, their identifiers and connection state.' },
     { syntax: 'events [watch-id]', description: 'Read recorded PR activity for all watches or one saved watch.' },
     { syntax: 'remove <watch-id>', description: 'Stop one saved watch.' },
-    { syntax: 'retry <watch-id>', description: 'Retry one saved watch, including a blocked authentication attempt.' },
+    { syntax: 'retry [watch-id]', description: 'Immediately re-check all paused watches, or one saved watch.' },
     ...settingsCommand.operations,
   ]),
   settingsCommand.details,
@@ -86,7 +86,8 @@ export function parseCommand(raw) {
     };
   }
   if (verb === 'status' && rest.length === 0) return { action: 'status' };
-  if (['remove', 'retry'].includes(verb) && rest.length === 1) return { action: verb, watchId: rest[0] };
+  if (verb === 'remove' && rest.length === 1) return { action: 'remove', watchId: rest[0] };
+  if (verb === 'retry' && rest.length <= 1) return { action: 'retry', ...(rest[0] ? { watchId: rest[0] } : {}) };
   if (verb === 'events' && rest.length <= 1) return { action: 'events', ...(rest[0] ? { watchId: rest[0] } : {}) };
   if (verb === 'settings') {
     const input = settingsCommand.parse(raw);
@@ -128,10 +129,15 @@ async function wizard(session, execute) {
       await session.log('No watches are saved in this session. Choose Watch a PR or Watch a repository to add one.', { level: 'info' });
       return null;
     }
-    const watchId = await selectCommandOption(session, 'Choose a saved watch.', watches.map(watch => ({
+    const options = watches.map(watch => ({
       label: `${watch.kind === 'pr' ? 'PR' : 'Repository'}: ${watch.url} (${watch.status})`, value: watch.id,
-    })));
-    return watchId === null ? null : { action, watchId };
+    }));
+    if (action === 'retry' && watches.some(watch => ['waiting', 'retrying'].includes(watch.status))) {
+      options.unshift({ label: 'All paused watches', value: '__all__' });
+    }
+    const watchId = await selectCommandOption(session, 'Choose a saved watch.', options);
+    if (watchId === null) return null;
+    return watchId === '__all__' ? { action } : { action, watchId };
   }
   return { action };
 }
@@ -143,13 +149,15 @@ export function slashCommand(getSession, execute) {
     getSession, usage, parse: parseCommand, wizard: session => wizard(session, execute),
     execute: async input => {
       const result = await execute(input);
-      await getSession().log(formatResult(result), { level: result.warning ? 'warning' : 'info' });
+      const output = result.warning
+        ? (result.watchId ? `${result.warning}\nSaved watch ${result.watchId} (status: ${result.status}).` : result.warning)
+        : formatResult(result);
+      await getSession().log(output, { level: result.warning ? 'warning' : 'info' });
     },
   });
 }
 
 export function formatResult(result) {
-  if (result.warning) return result.warning;
   return JSON.stringify(result, null, 2);
 }
 
@@ -162,7 +170,7 @@ const settingProperties = Object.fromEntries(Object.entries(defaults).map(([key,
 export function nativeTool(execute) {
   return {
     name: 'pr_watch',
-    description: 'Manage Azure DevOps PR/repository watches and recorded external events. Settings apply to user/session defaults; watch_options edits a saved watch, identified by status. Queued notices do not interrupt active work. Events reads pending batches; includeRead shows retained history.',
+    description: 'Manage Azure DevOps PR/repository watches and recorded external events. Settings apply to user/session defaults; watch_options edits a saved watch, identified by status. Retry re-checks all paused watches when watchId is omitted, or one watch when watchId is given. Queued notices do not interrupt active work. Events reads pending batches; includeRead shows retained history.',
     parameters: {
       type: 'object',
       properties: {

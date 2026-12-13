@@ -117,20 +117,29 @@ sleep between attempts. Unchanged snapshots are not rewritten. Logging uses
 bounded asynchronous delivery and rotating files.
 
 Transient failures preserve checkpoints and retry with exponential backoff.
-Known authentication failures stop further tool calls until the server reconnects
-or you explicitly run `/pr-watch retry <watch-id>`. Authentication behavior inside
-the MCP remains controlled by Copilot and that server.
+Authentication errors use a shared per-server cooldown that backs off steeply
+(1, 5, 15, then 60 minutes) rather than permanently locking out or looping
+repeated login prompts. PR Watch also wakes up immediately if the owning session
+completes OAuth, reconnects the MCP server, or succeeds on a tool call for that
+server. An optional `/pr-watch retry [watch-id]` checks immediately without
+waiting. Authentication behavior inside the MCP remains controlled by Copilot
+and that server.
+
+Brief glitches and routine token expirations stay quiet in the chat timeline
+during a short grace period (~2 minutes) and heal silently when the next retry
+succeeds. Persistent outages post one warning for the extension (not one per
+watch), and one resumed notice only if a downtime warning was posted.
 
 An unavailable MCP does not prevent installation or extension startup. Requesting
-a watch displays one line:
+a watch saves it visibly waiting and displays one line:
 
 > PR Watch is not running: Azure DevOps MCP is unavailable. Setup guide:
 > https://learn.microsoft.com/en-us/azure/devops/mcp-server/remote-mcp-server
 
-The runtime prefixes that warning with a red circle. The watch remains visibly
-waiting, not active. After configuring the server, `/mcp reload` refreshes MCP
-connections. PR Watch retries automatically. Warnings are emitted on state
-changes rather than repeated on every attempt.
+The runtime prefixes that warning with a red circle. When paused specifically
+for expired authentication, the warning identifies authentication rather than
+missing setup. After configuring the server, `/mcp reload` refreshes MCP
+connections and PR Watch resumes automatically.
 
 ## Development
 

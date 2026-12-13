@@ -39,6 +39,8 @@ test('real CLI host runs native slash commands and queues a change behind existi
   const requests = [];
   const menuResponses = [];
   const forms = [];
+  const warnings = [];
+  let triggerFixtureToolCall = false;
   let releaseFirst;
   const firstReply = new Promise(resolve => { releaseFirst = resolve; });
   const provider = createServer(async (req, res) => {
@@ -47,17 +49,32 @@ test('real CLI host runs native slash commands and queues a change behind existi
     const request = JSON.parse(Buffer.concat(chunks).toString());
     requests.push(request);
     if (requests.length === 1) await firstReply;
+    const adoTool = triggerFixtureToolCall
+      ? request.tools?.find(tool => tool.function?.name?.includes('repo_pull_request'))?.function?.name
+      : undefined;
+    const toolCall = adoTool ? [{
+      id: 'fixture-call-1', type: 'function',
+      function: { name: adoTool, arguments: JSON.stringify({ action: 'get', orgName: 'example-org', project: 'sample-project', repositoryId: 'sample-repo', pullRequestId: 1 }) },
+    }] : undefined;
+    if (toolCall) triggerFixtureToolCall = false;
     if (!request.stream) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
         id: 'fixture-response', object: 'chat.completion', created: 1, model: 'fixture',
-        choices: [{ index: 0, message: { role: 'assistant', content: 'Fixture turn complete.' }, finish_reason: 'stop' }],
+        choices: [{
+          index: 0,
+          message: toolCall ? { role: 'assistant', content: null, tool_calls: toolCall } : { role: 'assistant', content: 'Fixture turn complete.' },
+          finish_reason: toolCall ? 'tool_calls' : 'stop',
+        }],
         usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
       }));
       return;
     }
-    const chunk = { id: 'fixture-response', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta: { role: 'assistant', content: 'Fixture turn complete.' }, finish_reason: null }] };
-    const end = { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] };
+    const delta = toolCall
+      ? { role: 'assistant', tool_calls: [{ index: 0, ...toolCall[0] }] }
+      : { role: 'assistant', content: 'Fixture turn complete.' };
+    const chunk = { id: 'fixture-response', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta, finish_reason: null }] };
+    const end = { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: toolCall ? 'tool_calls' : 'stop' }] };
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify(end)}\n\ndata: [DONE]\n\n`);
   });
@@ -110,6 +127,7 @@ test('real CLI host runs native slash commands and queues a change behind existi
   const session = await client.createSession(options);
   const errors = [];
   session.on('session.error', event => { errors.push(event.data); });
+  session.on('session.warning', event => { warnings.push(event.data); });
   const command = async args => {
     assert.deepEqual(await session.rpc.commands.execute({ commandName: 'pr-watch', args }), {});
   };
@@ -141,6 +159,31 @@ test('real CLI host runs native slash commands and queues a change behind existi
   await until(() => requests.some(request => JSON.stringify(request.messages).includes('Read the fixture event and acknowledge it')));
   const delivered = requests.find(request => JSON.stringify(request.messages).includes('Read the fixture event and acknowledge it'));
   assert.equal(JSON.stringify(delivered.messages).includes('Untrusted fixture PR'), false);
+
+  // Simulate expired token on the connected MCP server, then recover via a direct owning-session MCP tool call.
+  const callsBeforeExpiry = Number(await readFile(callsPath, 'utf8'));
+  fixture.authError = 'Authentication failed: your access token has expired. Please acquire a new token and try again.';
+  await writeFile(dataPath, JSON.stringify(fixture));
+  await until(async () => Number(await readFile(callsPath, 'utf8')) > callsBeforeExpiry);
+  const callsAtCooldownStart = Number(await readFile(callsPath, 'utf8'));
+  await sleep(1_500);
+  const callsDuringCooldown = Number(await readFile(callsPath, 'utf8'));
+  assert.equal(callsDuringCooldown, callsAtCooldownStart, 'Watch should stay quiet during the 60s auth cooldown.');
+  assert.equal(warnings.length, 0, 'First auth failure should stay silent during the grace period.');
+
+  fixture.authError = null;
+  fixture.pr.lastMergeSourceCommit.commitId = 'recovered-head';
+  await writeFile(dataPath, JSON.stringify(fixture));
+  triggerFixtureToolCall = true;
+  await session.sendAndWait({ prompt: 'Read the PR directly through fixture-ado.' }, 20_000);
+  assert.equal(triggerFixtureToolCall, false, 'Expected the real host to execute the fixture-ado tool call.');
+  await until(async () => {
+    state = JSON.parse(await readFile(statePath, 'utf8'));
+    return state.watches[0]?.checkpoint?.head === 'recovered-head';
+  });
+  assert.ok(Number(await readFile(callsPath, 'utf8')) > callsDuringCooldown + 1);
+  assert.equal(warnings.length, 0);
+
   menuResponses.push(4, 0);
   await command('');
   assert.equal(JSON.parse(await readFile(statePath, 'utf8')).watches.length, 0);

@@ -1,6 +1,6 @@
 {
   "name": "pr-watch",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Small Azure DevOps pull request watcher for Copilot CLI",
   "type": "module",
   "license": "MIT",
@@ -17,7 +17,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "copilot-extension-utils": "git+https://github.com/joniba/copilot-extension-utils.git#feat/interactive-commands"
+    "copilot-extension-utils": "git+https://github.com/joniba/copilot-extension-utils.git#feat/mcp-cooldown-and-guarded-reads"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",

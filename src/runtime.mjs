@@ -17,7 +17,11 @@ import { initialState, validateState, createController } from './controller.mjs'
 import { defaults, validateSettings } from './settings.mjs';
 import { isAuthenticationError } from './ado.mjs';
 
-export async function attachPrWatch(session, { home = process.env.COPILOT_HOME ?? join(homedir(), '.copilot') } = {}) {
+export async function attachPrWatch(session, {
+  home = process.env.COPILOT_HOME ?? join(homedir(), '.copilot'),
+  authBackoffMs,
+  warningGraceMs,
+} = {}) {
   const root = join(home, 'pr-watch');
   const directory = join(root, 'sessions', session.sessionId);
   const logDirectory = join(directory, 'logs');
@@ -97,7 +101,7 @@ export async function attachPrWatch(session, { home = process.env.COPILOT_HOME ?
         signature, delivery,
         logger: createLogger({
           debug: settings.logLevel === 'debug',
-          fields: ['status', 'code', 'errorType', 'error', 'failures', 'changes', 'watchId', 'operationId', 'durationMs', 'attempts', 'changed'],
+          fields: ['status', 'reason', 'retryAt', 'code', 'errorType', 'error', 'failures', 'changes', 'watchId', 'operationId', 'durationMs', 'attempts', 'changed'],
           sinks: [record => { delivery.submit(record); }],
         }),
       };
@@ -109,8 +113,10 @@ export async function attachPrWatch(session, { home = process.env.COPILOT_HOME ?
   const notifier = createSessionNotifier({ session });
   const controller = createController({
     state, userSettings, notifier, report, log, paths,
+    ...(warningGraceMs !== undefined ? { warningGraceMs } : {}),
     createMcpClient: (serverName, requiredTools) => createSessionMcpClient({
       rpc: session.rpc.mcp, serverName, requiredTools, isAuthenticationError,
+      ...(authBackoffMs !== undefined ? { authBackoffMs } : {}),
     }),
   });
 
@@ -142,6 +148,59 @@ export async function attachPrWatch(session, { home = process.env.COPILOT_HOME ?
     return operation;
   }
 
+  const oauthRequests = new Map();
+  const mcpToolCalls = new Map();
+  function remember(map, key, value, limit) {
+    map.set(key, value);
+    if (map.size > limit) map.delete(map.keys().next().value);
+  }
+  function onServerRecovered(serverName) {
+    if (closed || typeof serverName !== 'string' || !serverName) return;
+    if (!controller.notifyServerAvailable(serverName)) return;
+    void log('info', 'mcp.recovery_observed', { status: 'connected' });
+    void reschedule().catch(error => {
+      void log('error', 'polling.restart_failed', { code: error.code, errorType: error.name, error });
+    });
+  }
+  if (typeof session.on === 'function') {
+    const unsubscribers = [
+      session.on('mcp.oauth_required', event => {
+        const { requestId, serverName } = event?.data ?? {};
+        if (requestId && serverName) remember(oauthRequests, requestId, serverName, 64);
+      }),
+      session.on('mcp.oauth_completed', event => {
+        const { requestId, outcome } = event?.data ?? {};
+        const serverName = requestId ? oauthRequests.get(requestId) : undefined;
+        if (requestId) oauthRequests.delete(requestId);
+        if (outcome === 'token' && serverName) onServerRecovered(serverName);
+      }),
+      session.on('mcp.oauth_recovery_completed', event => {
+        const { serverName, outcome } = event?.data ?? {};
+        if (outcome === 'succeeded' && serverName) onServerRecovered(serverName);
+      }),
+      session.on('session.mcp_server_status_changed', event => {
+        const { serverName, status } = event?.data ?? {};
+        if (status === 'connected' && serverName) onServerRecovered(serverName);
+      }),
+      session.on('tool.execution_start', event => {
+        const data = event?.data ?? {};
+        const serverName = data.mcpConfigServerName ?? data.mcpServerName;
+        if (data.toolCallId && serverName) remember(mcpToolCalls, data.toolCallId, serverName, 128);
+      }),
+      session.on('tool.execution_complete', event => {
+        const data = event?.data ?? {};
+        const serverName = data.toolCallId ? mcpToolCalls.get(data.toolCallId) : undefined;
+        if (data.toolCallId) mcpToolCalls.delete(data.toolCallId);
+        if (data.success === true && serverName) onServerRecovered(serverName);
+      }),
+    ];
+    cleanup.defer(() => {
+      for (const unsubscribe of unsubscribers) if (typeof unsubscribe === 'function') unsubscribe();
+      oauthRequests.clear();
+      mcpToolCalls.clear();
+    });
+  }
+
   cleanup.defer(() => {
     for (const entry of loggers.values()) entry.delivery.close();
   });
@@ -160,8 +219,10 @@ export async function attachPrWatch(session, { home = process.env.COPILOT_HOME ?
       try {
         const result = await controller.execute(input);
         if (input.action === 'status') result.logging = [...loggers.values()].map(entry => entry.delivery.getHealth());
-        if (['watch_pr', 'watch_repo', 'remove', 'retry'].includes(input.action)
-          || (['settings', 'watch_options'].includes(input.action) && (Object.keys(input.set ?? {}).length || input.unset?.length))) {
+        const shouldRestart = ['watch_pr', 'watch_repo', 'remove'].includes(input.action)
+          || (input.action === 'retry' && Boolean(result.watchId || result.retried?.length))
+          || (['settings', 'watch_options'].includes(input.action) && (Object.keys(input.set ?? {}).length || input.unset?.length));
+        if (shouldRestart) {
           if (input.action === 'remove') {
             loggers.get(input.watchId)?.delivery.close();
             loggers.delete(input.watchId);

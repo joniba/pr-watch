@@ -18,6 +18,7 @@ async function handle(request) {
   if (request.method === 'tools/call') {
     await writeFile(callsPath, String(++calls));
     const data = JSON.parse(await readFile(dataPath, 'utf8'));
+    if (data.authError) return { isError: true, content: [{ type: 'text', text: data.authError }] };
     const value = request.params.name === 'repo_pull_request_thread' ? data.threads
       : request.params.arguments.action === 'list' ? data.repository : data.pr;
     return { content: [{ type: 'text', text: JSON.stringify(value) }] };
