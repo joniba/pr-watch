@@ -127,8 +127,9 @@ and that server.
 
 Brief glitches and routine token expirations stay quiet in the chat timeline
 during a short grace period (~2 minutes) and heal silently when the next retry
-succeeds. Persistent outages post one warning for the extension (not one per
-watch), and one resumed notice only if a downtime warning was posted.
+succeeds. Persistent outages post one warning for the extension on the next
+poll or retry after the grace window (not one per watch, and without extra
+background timers), and one resumed notice only if a downtime warning was posted.
 
 An unavailable MCP does not prevent installation or extension startup. Requesting
 a watch saves it visibly waiting and displays one line:

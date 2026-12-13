@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createAdoReader, parseTarget } from '../src/ado.mjs';
+import { createAdoReader, isAuthenticationError, parseTarget } from '../src/ado.mjs';
 import { defaults } from '../src/settings.mjs';
 
 const repositoryUrl = 'https://dev.azure.com/example-org/sample%20project/_git/sample-repo';
@@ -66,4 +66,11 @@ test('a provider ignoring pagination cannot trap the watcher in an infinite requ
   });
   await assert.rejects(reader.repository(target, { ...defaults, pageSize: 1 }), /no progress/);
   assert.equal(calls, 2);
+});
+
+test('authentication error classifier matches expired tokens and auth failures without false positives on repo names', () => {
+  assert.equal(isAuthenticationError(new Error('Authentication failed: your access token has expired.')), true);
+  assert.equal(isAuthenticationError(new Error('OAuth token expired')), true);
+  assert.equal(isAuthenticationError(new Error('Please sign-in to continue')), true);
+  assert.equal(isAuthenticationError(new Error('Repository oauth-service or sign-in-ui does not exist')), false);
 });

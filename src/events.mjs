@@ -1,11 +1,5 @@
 const votes = new Map([[10, 'approved'], [5, 'approved with suggestions'], [0, 'no vote'], [-5, 'waiting for author'], [-10, 'rejected']]);
 
-export function requiredTools(kind, settings) {
-  return kind === 'pr' && (settings.events.includes('comments') || settings.events.includes('reviews'))
-    ? ['repo_pull_request', 'repo_pull_request_thread']
-    : ['repo_pull_request'];
-}
-
 export function repositoryChanges(previous, current) {
   const published = new Set(previous?.publishedIds ?? []);
   const events = [];

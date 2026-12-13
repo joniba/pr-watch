@@ -5,10 +5,12 @@ import { attachPrWatch } from './runtime.mjs';
 let session;
 const connected = Promise.withResolvers();
 const ready = connected.promise.then(value => attachPrWatch(value));
-const execute = async (input, invocation) => {
+const execute = async (input, options) => {
   const runtime = await ready;
-  if (invocation && invocation.sessionId !== session.sessionId) throw new TypeError('PR Watch belongs to another session.');
-  return runtime.execute(input);
+  if (options?.sessionId !== undefined && options.sessionId !== session.sessionId) {
+    throw new TypeError('PR Watch belongs to another session.');
+  }
+  return runtime.execute(input, options);
 };
 const command = slashCommand(() => session, execute);
 const handleCommand = command.handler;

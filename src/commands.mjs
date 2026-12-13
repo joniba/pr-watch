@@ -148,7 +148,7 @@ export function slashCommand(getSession, execute) {
     description: 'Watch Azure DevOps PR changes or newly published repository PRs.',
     getSession, usage, parse: parseCommand, wizard: session => wizard(session, execute),
     execute: async input => {
-      const result = await execute(input);
+      const result = await execute(input, { callerLogsWarning: true });
       const output = result.warning
         ? (result.watchId ? `${result.warning}\nSaved watch ${result.watchId} (status: ${result.status}).` : result.warning)
         : formatResult(result);

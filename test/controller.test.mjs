@@ -290,3 +290,109 @@ test('retry without watchId retries all paused watches and missing/unknown IDs r
   assert.equal(unknownOptions.resultType, 'failure');
   assert.match(unknownOptions.textResultForLlm, /Watch not found: missing-id/);
 });
+
+test('per-watch poll errors do not flap when a healthy sibling succeeds on the same server', async () => {
+  const h = harness({ realMcp: true });
+  let failWatch1 = false;
+  const origCreate = h.dependencies.createMcpClient;
+  let callCount = 0;
+  h.dependencies.createMcpClient = (serverName, tools) => {
+    const inner = origCreate(serverName, tools);
+    return {
+      ...inner,
+      async callTool(toolName, args, opts) {
+        callCount++;
+        if (failWatch1 && args.pullRequestId === 1) throw new Error('PR 1 returned 404');
+        return inner.callTool(toolName, args, opts);
+      },
+    };
+  };
+  const controller = createController(h.dependencies);
+  await controller.execute({ action: 'watch_pr', url });
+  await controller.execute({ action: 'watch_pr', url: url2 });
+  await controller.poll();
+  assert.equal(h.reports.length, 0);
+
+  // Watch 1 fails while Watch 2 succeeds: no false resumed notice and Watch 1's error timer persists.
+  failWatch1 = true;
+  h.advance(300_000);
+  await controller.poll();
+  assert.equal(h.reports.length, 0);
+  h.advance(120_000);
+  await controller.poll();
+  assert.equal(h.reports.length, 1);
+  assert.match(h.reports[0].message, /persistent errors/i);
+
+  // Watch 2 succeeds again while Watch 1 is still failing: must not falsely report resumed or re-warn.
+  h.advance(300_000);
+  await controller.poll();
+  assert.equal(h.reports.length, 1);
+
+  // Watch 1 finally recovers: now reports resumed once.
+  failWatch1 = false;
+  h.advance(300_000);
+  await controller.poll();
+  assert.equal(h.reports.length, 2);
+  assert.equal(h.reports[1].message, 'PR Watch resumed.');
+  assert.ok(callCount > 4);
+});
+
+test('recovery wakes burst-safely, ignores retrying watches, gates multi-org tool wakes, evicts removed clients, and guards checkAvailability in catch', async () => {
+  const h = harness({ realMcp: true });
+  const w1 = await h.controller.execute({ action: 'watch_pr', url });
+  const w2 = await h.controller.execute({ action: 'watch_pr', url: url2 });
+  await h.controller.poll();
+
+  // Enter auth cooldown.
+  h.context.authError = 'Authentication failed: your access token has expired.';
+  h.advance(300_000);
+  await h.controller.poll();
+
+  // Burst of recovery events wakes only once because watches move to 'starting'.
+  assert.equal(h.controller.notifyServerAvailable('ado-remote', 'oauth'), true);
+  assert.equal(h.controller.notifyServerAvailable('ado-remote', 'reconnect'), false);
+  assert.equal(h.controller.notifyServerAvailable('ado-remote', 'tool'), false);
+
+  // If the probe fails auth again, a tool completion wakes at most once per outage (multi-org backoff guard).
+  await h.controller.poll();
+  assert.equal(h.controller.notifyServerAvailable('ado-remote', 'tool'), true);
+  await h.controller.poll();
+  assert.equal(h.controller.notifyServerAvailable('ado-remote', 'tool'), false);
+  // Explicit OAuth/reconnect still wakes immediately.
+  assert.equal(h.controller.notifyServerAvailable('ado-remote', 'oauth'), true);
+  h.context.authError = undefined;
+  await h.controller.poll();
+
+  // Per-watch transient error ('retrying') is not woken by tool completion.
+  h.context.failure = new Error('Per-watch 404');
+  h.advance(300_000);
+  await h.controller.poll();
+  assert.equal(h.controller.notifyServerAvailable('ado-remote', 'tool'), false);
+  h.context.failure = undefined;
+
+  // Removing all watches on a server evicts its cached client so new watches start fresh.
+  await h.controller.execute({ action: 'remove', watchId: w1.watchId });
+  await h.controller.execute({ action: 'remove', watchId: w2.watchId });
+  assert.equal(h.controller.notifyServerAvailable('ado-remote', 'oauth'), false);
+
+  // If checkAvailability throws inside poll's catch after an auth error, poll still records watch.failed without crashing.
+  let throwOnCheck = false;
+  const controller = createController({
+    ...h.dependencies,
+    createMcpClient: () => ({
+      async checkAvailability() {
+        if (throwOnCheck) throw new Error('RPC listConfigured failed');
+        return { status: 'ready' };
+      },
+      async callTool() {
+        throwOnCheck = true;
+        throw Object.assign(new Error('Unauthorized'), { code: 401 });
+      },
+      resetAuthenticationBlock() {},
+    }),
+  });
+  await controller.execute({ action: 'watch_pr', url });
+  throwOnCheck = false;
+  await controller.poll();
+  assert.equal((await controller.execute({ action: 'status' })).watches[0].status, 'retrying');
+});

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { formatResult, nativeTool, parseCommand, settingDefinitions, slashCommand, usage } from '../src/commands.mjs';
+import { createController, initialState } from '../src/controller.mjs';
 import { defaults } from '../src/settings.mjs';
 
 const url = 'https://dev.azure.com/example-org/sample-project/_git/sample-repo/pullrequest/1';
@@ -130,4 +131,35 @@ test('retry supports optional watchId, wizard offers retry-all, and waiting resu
   const toolResult = await tool.handler({ action: 'watch_pr', url });
   assert.equal(toolResult.resultType, 'success');
   assert.deepEqual(JSON.parse(toolResult.textResultForLlm), waiting);
+});
+
+test('slash command with real controller emits only one warning when MCP is not configured', async () => {
+  let saved = initialState();
+  const logs = [];
+  const session = {
+    sessionId: 'combined-slash', capabilities: { ui: { elicitation: false } },
+    async log(message, options) { logs.push({ message, ...options }); },
+  };
+  const controller = createController({
+    state: {
+      async read() { return structuredClone(saved); },
+      async update(update) { saved = await update(structuredClone(saved)); return structuredClone(saved); },
+    },
+    userSettings: { async read() { return {}; }, async update() {} },
+    createMcpClient: () => ({
+      async checkAvailability() { return { status: 'not-configured' }; },
+      async callTool() { assert.fail('Should not call tool when not configured'); },
+      resetAuthenticationBlock() {},
+    }),
+    notifier: { async notify() { return { status: 'accepted' }; } },
+    async report(message, level) { logs.push({ message, level }); },
+    async log() {},
+  });
+  const command = slashCommand(() => session, controller.execute);
+  await command.handler({ sessionId: session.sessionId, args: `watch-pr ${url}` });
+  assert.equal(logs.length, 1);
+  assert.match(logs[0].message, /Azure DevOps MCP is unavailable/);
+  assert.match(logs[0].message, /Saved watch .+ \(status: waiting\)/);
+  await controller.poll();
+  assert.equal(logs.length, 1);
 });

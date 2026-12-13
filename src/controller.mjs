@@ -1,12 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { resolveScopedSettings } from 'copilot-extension-utils/settings/scope';
-import { authPausedMessage, createAdoReader, isAuthenticationError, parseTarget, unavailableMessage } from './ado.mjs';
+import { adoTools, authPausedMessage, createAdoReader, isAuthenticationError, parseTarget, unavailableMessage } from './ado.mjs';
 import { defaults, validateSettings } from './settings.mjs';
 import { detectChanges } from './events.mjs';
 
 const DEFAULT_WARNING_GRACE_MS = 120_000;
 const MAX_TIMER_MS = 2_147_483_647;
-const ALL_ADO_TOOLS = ['repo_pull_request', 'repo_pull_request_thread'];
 
 export function initialState() {
   return { schemaVersion: 1, settings: {}, watches: [], events: [] };
@@ -53,34 +52,54 @@ export function createController({
 
   function clientFor(settings) {
     if (!clients.has(settings.mcpServer)) {
-      clients.set(settings.mcpServer, createMcpClient(settings.mcpServer, ALL_ADO_TOOLS));
+      clients.set(settings.mcpServer, createMcpClient(settings.mcpServer, adoTools));
     }
     return clients.get(settings.mcpServer);
   }
 
   function noticeFor(serverName) {
     if (!serverNotices.has(serverName)) {
-      serverNotices.set(serverName, { unhealthySince: null, announcedKind: null });
+      serverNotices.set(serverName, {
+        unhealthySince: null,
+        announcedKind: null,
+        pollErrorAnnounced: false,
+        toolProbeAttempted: false,
+      });
     }
     return serverNotices.get(serverName);
+  }
+
+  function hasRetryingWatch(serverName) {
+    for (const entry of health.values()) {
+      if (entry.server === serverName && entry.status === 'retrying') return true;
+    }
+    return false;
   }
 
   async function reportServerHealthy(serverName) {
     const notice = serverNotices.get(serverName);
     if (!notice) return;
-    const wasAnnounced = notice.announcedKind !== null;
+    let resumed = false;
+    if (notice.announcedKind !== null) {
+      notice.announcedKind = null;
+      resumed = true;
+    }
     notice.unhealthySince = null;
-    notice.announcedKind = null;
-    if (wasAnnounced) await report('PR Watch resumed.', 'info');
+    notice.toolProbeAttempted = false;
+    if (notice.pollErrorAnnounced && !hasRetryingWatch(serverName)) {
+      notice.pollErrorAnnounced = false;
+      resumed = true;
+    }
+    if (resumed) await report('PR Watch resumed.', 'info');
   }
 
-  async function reportServerIssue(serverName, kind, message, immediate = false) {
+  async function reportAvailabilityIssue(serverName, kind, message, { immediate = false, callerLogsWarning = false } = {}) {
     const notice = noticeFor(serverName);
     notice.unhealthySince ??= now();
     if (!immediate && now() - notice.unhealthySince < warningGraceMs) return;
     if (notice.announcedKind === kind) return;
     notice.announcedKind = kind;
-    await report(message, 'warning');
+    if (!callerLogsWarning) await report(message, 'warning');
   }
 
   async function recordUnavailable(watch, settings, availability, { fromCall = false } = {}) {
@@ -93,16 +112,17 @@ export function createController({
       status: 'waiting',
       reason,
       failures: availability.authFailures ?? 0,
+      errorSince: undefined,
       nextPoll,
       server: settings.mcpServer,
     });
     const isConfigIssue = availability.status === 'not-configured' || availability.status === 'disabled';
     if (isConfigIssue) {
-      await reportServerIssue(settings.mcpServer, 'config', unavailableMessage, true);
+      await reportAvailabilityIssue(settings.mcpServer, 'config', unavailableMessage, { immediate: true });
     } else if (reason === 'needs-auth') {
-      await reportServerIssue(settings.mcpServer, 'auth', authPausedMessage, (availability.authFailures ?? 0) >= 2);
+      await reportAvailabilityIssue(settings.mcpServer, 'auth', authPausedMessage, { immediate: (availability.authFailures ?? 0) >= 2 });
     } else {
-      await reportServerIssue(settings.mcpServer, 'unavailable', unavailableMessage, false);
+      await reportAvailabilityIssue(settings.mcpServer, 'unavailable', unavailableMessage, { immediate: false });
     }
     if (!fromCall && (before?.status !== 'waiting' || before?.reason !== reason)) {
       await log('warn', 'mcp.waiting', {
@@ -193,16 +213,24 @@ export function createController({
         signal?.throwIfAborted();
         await sendPending(watch, signal, settings);
         health.set(watch.id, {
-          status: 'active', reason: undefined, failures: 0, lastSuccess: timestamp,
+          status: 'active', reason: undefined, failures: 0, errorSince: undefined, lastSuccess: timestamp,
           nextPoll: now() + settings.pollIntervalMs, server: settings.mcpServer,
         });
         await reportServerHealthy(settings.mcpServer);
         await log('debug', 'watch.polled', { changes: changes.events.length, watchId: watch.id }, settings);
       } catch (error) {
         if (signal?.aborted) throw error;
-        const available = error.code === 'ERR_MCP_UNAVAILABLE' && error.availability
-          ? error.availability
-          : isAuthenticationError(error) ? await client.checkAvailability({ signal }) : null;
+        let available = null;
+        if (error.code === 'ERR_MCP_UNAVAILABLE' && error.availability) {
+          available = error.availability;
+        } else if (isAuthenticationError(error)) {
+          try {
+            available = await client.checkAvailability({ signal });
+          } catch (checkError) {
+            if (signal?.aborted) throw checkError;
+            available = null;
+          }
+        }
         if (available && available.status !== 'ready') {
           readiness.set(client, available);
           await recordUnavailable(watch, settings, available, { fromCall: true });
@@ -215,16 +243,21 @@ export function createController({
           }, settings);
           continue;
         }
-        const failures = (health.get(watch.id)?.failures ?? 0) + 1;
+        const previous = health.get(watch.id);
+        const failures = (previous?.failures ?? 0) + 1;
+        const errorSince = previous?.errorSince ?? now();
         const delay = Math.min(settings.maxRetryIntervalMs, settings.retryIntervalMs * 2 ** Math.min(failures - 1, 20));
         health.set(watch.id, {
-          ...health.get(watch.id),
-          status: 'retrying', reason: 'Poll failed', failures, nextPoll: now() + delay, server: settings.mcpServer,
+          ...previous,
+          status: 'retrying', reason: 'Poll failed', failures, errorSince, nextPoll: now() + delay, server: settings.mcpServer,
         });
-        await reportServerIssue(
-          settings.mcpServer, 'error',
-          'PR Watch encountered persistent errors; it will keep retrying. See /pr-watch status.', false,
-        );
+        if (now() - errorSince >= warningGraceMs) {
+          const notice = noticeFor(settings.mcpServer);
+          if (!notice.pollErrorAnnounced) {
+            notice.pollErrorAnnounced = true;
+            await report('PR Watch encountered persistent errors; it will keep retrying. See /pr-watch status.', 'warning');
+          }
+        }
         await log('error', 'watch.failed', { code: error.code, errorType: error.name, error, failures, watchId: watch.id }, settings);
       }
     }
@@ -233,18 +266,24 @@ export function createController({
     return { empty: due.length === 0, delayMs: Math.min(MAX_TIMER_MS, Math.max(1, Math.min(...due) - now())) };
   }
 
-  function notifyServerAvailable(serverName) {
+  function notifyServerAvailable(serverName, source = 'event') {
     const client = clients.get(serverName);
     if (!client) return false;
-    let woke = false;
-    for (const entry of health.values()) {
-      if (entry.server === serverName && (entry.status === 'waiting' || entry.status === 'retrying')) {
-        entry.nextPoll = 0;
-        woke = true;
-      }
+    const waiting = [...health.values()].filter(entry => entry.server === serverName && entry.status === 'waiting');
+    if (waiting.length === 0) return false;
+    const hasAuthWaiting = waiting.some(entry => entry.reason === 'needs-auth');
+    const notice = noticeFor(serverName);
+    if (source === 'tool') {
+      if (!hasAuthWaiting || notice.toolProbeAttempted) return false;
+      notice.toolProbeAttempted = true;
+    } else {
+      notice.toolProbeAttempted = false;
     }
-    if (!woke) return false;
-    client.resetAuthenticationBlock();
+    if (hasAuthWaiting) client.resetAuthenticationBlock();
+    for (const entry of waiting) {
+      entry.status = 'starting';
+      entry.nextPoll = 0;
+    }
     return true;
   }
 
@@ -252,7 +291,7 @@ export function createController({
     const data = await state.read();
     return {
       watches: data.watches.map(watch => {
-        const { server: _server, ...entry } = health.get(watch.id) ?? { status: 'starting' };
+        const { server: _server, errorSince: _errorSince, ...entry } = health.get(watch.id) ?? { status: 'starting' };
         return {
           id: watch.id, kind: watch.kind, url: watch.target.url,
           lastSuccess: watch.lastSuccess, ...entry,
@@ -274,7 +313,7 @@ export function createController({
     return new TypeError(`Watch not found: ${watchId}. Run status to list saved watch IDs.`);
   }
 
-  async function execute(input) {
+  async function execute(input, { callerLogsWarning = false } = {}) {
     if (input.action === 'status') return status();
     if (input.action === 'watch_pr' || input.action === 'watch_repo') {
       const kind = input.action === 'watch_pr' ? 'pr' : 'repo';
@@ -307,9 +346,9 @@ export function createController({
         nextPoll: availability.retryAt ?? 0, server: settings.mcpServer,
       });
       if (availability.status === 'not-configured' || availability.status === 'disabled') {
-        await reportServerIssue(settings.mcpServer, 'config', unavailableMessage, true);
+        await reportAvailabilityIssue(settings.mcpServer, 'config', unavailableMessage, { immediate: true, callerLogsWarning });
       } else if (reason === 'needs-auth' && (availability.authFailures ?? 0) >= 2) {
-        await reportServerIssue(settings.mcpServer, 'auth', authPausedMessage, true);
+        await reportAvailabilityIssue(settings.mcpServer, 'auth', authPausedMessage, { immediate: true, callerLogsWarning });
       }
       return {
         watchId: watch.id, status: 'waiting', reason, warning,
@@ -325,8 +364,15 @@ export function createController({
       });
       const removedHealth = health.get(watchId);
       health.delete(watchId);
-      if (removedHealth?.server && ![...health.values()].some(entry => entry.server === removedHealth.server)) {
-        serverNotices.delete(removedHealth.server);
+      if (removedHealth?.server) {
+        const remainingForServer = [...health.values()].some(entry => entry.server === removedHealth.server);
+        if (!remainingForServer) {
+          serverNotices.delete(removedHealth.server);
+          clients.delete(removedHealth.server);
+        } else if (!hasRetryingWatch(removedHealth.server)) {
+          const notice = serverNotices.get(removedHealth.server);
+          if (notice) notice.pollErrorAnnounced = false;
+        }
       }
       return { removed: watchId };
     }
@@ -339,6 +385,7 @@ export function createController({
         if (!watch) throw watchNotFound(watchId);
         const settings = settingsFor(watch, data, global);
         clientFor(settings).resetAuthenticationBlock();
+        noticeFor(settings.mcpServer).toolProbeAttempted = false;
         health.set(watch.id, { status: 'starting', nextPoll: 0, server: settings.mcpServer });
         return { watchId: watch.id, status: 'starting' };
       }
@@ -348,6 +395,7 @@ export function createController({
       for (const watch of targets) {
         const settings = settingsFor(watch, data, global);
         clientFor(settings).resetAuthenticationBlock();
+        noticeFor(settings.mcpServer).toolProbeAttempted = false;
         health.set(watch.id, { status: 'starting', nextPoll: 0, server: settings.mcpServer });
       }
       return { retried: targets.map(watch => watch.id), status: 'starting' };

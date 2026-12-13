@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
-import { attachPrWatch } from '../src/runtime.mjs';
+import { attachPrWatch, observeSessionMcpRecovery } from '../src/runtime.mjs';
 
 const url = 'https://dev.azure.com/example-org/sample-project/_git/sample-repo/pullrequest/1';
 
@@ -197,4 +197,52 @@ test('a failed runtime refresh does not poison later restarts', async t => {
   const calls = f.data.calls;
   await f.runtime.refresh();
   await until(() => f.data.calls > calls);
+});
+
+test('observeSessionMcpRecovery handles all recovery events, ignores non-successes, bounds maps, and unsubscribes', () => {
+  const listeners = new Map();
+  const session = {
+    on(eventType, handler) {
+      if (!listeners.has(eventType)) listeners.set(eventType, new Set());
+      listeners.get(eventType).add(handler);
+      return () => { listeners.get(eventType)?.delete(handler); };
+    },
+    emit(eventType, data) {
+      for (const handler of listeners.get(eventType) ?? []) handler({ type: eventType, data });
+    },
+  };
+  const recovered = [];
+  const dispose = observeSessionMcpRecovery(session, (serverName, source) => recovered.push([serverName, source]));
+
+  session.emit('mcp.oauth_required', { requestId: 'r1', serverName: 'ado-remote' });
+  session.emit('mcp.oauth_completed', { requestId: 'r1', outcome: 'cancelled' });
+  session.emit('mcp.oauth_required', { requestId: 'r2', serverName: 'ado-remote' });
+  session.emit('mcp.oauth_completed', { requestId: 'r2', outcome: 'token' });
+  session.emit('mcp.oauth_recovery_completed', { serverName: 'ado-remote', outcome: 'failed' });
+  session.emit('mcp.oauth_recovery_completed', { serverName: 'ado-remote', outcome: 'succeeded' });
+  session.emit('session.mcp_server_status_changed', { serverName: 'ado-remote', status: 'failed' });
+  session.emit('session.mcp_server_status_changed', { serverName: 'ado-remote', status: 'connected' });
+  session.emit('session.mcp_server_tools_loaded', { serverName: 'ado-remote', toolCount: 2 });
+  session.emit('tool.execution_start', { toolCallId: 't1', mcpServerName: 'ado-remote' });
+  session.emit('tool.execution_complete', { toolCallId: 't1', success: false });
+  session.emit('tool.execution_start', { toolCallId: 't2', mcpServerName: 'ado-remote' });
+  session.emit('tool.execution_complete', { toolCallId: 't2', success: true });
+
+  // Eviction test (>64 OAuth requests evicts oldest).
+  for (let i = 0; i < 70; i++) session.emit('mcp.oauth_required', { requestId: `evict-${i}`, serverName: 'ado-remote' });
+  session.emit('mcp.oauth_completed', { requestId: 'evict-0', outcome: 'token' });
+  session.emit('mcp.oauth_completed', { requestId: 'evict-69', outcome: 'token' });
+
+  assert.deepEqual(recovered, [
+    ['ado-remote', 'oauth'],
+    ['ado-remote', 'oauth'],
+    ['ado-remote', 'reconnect'],
+    ['ado-remote', 'reconnect'],
+    ['ado-remote', 'tool'],
+    ['ado-remote', 'oauth'],
+  ]);
+
+  dispose();
+  session.emit('session.mcp_server_tools_loaded', { serverName: 'ado-remote', toolCount: 2 });
+  assert.equal(recovered.length, 6);
 });

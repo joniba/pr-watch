@@ -17,6 +17,56 @@ import { initialState, validateState, createController } from './controller.mjs'
 import { defaults, validateSettings } from './settings.mjs';
 import { isAuthenticationError } from './ado.mjs';
 
+export function observeSessionMcpRecovery(session, onRecovered) {
+  if (typeof session?.on !== 'function') return () => {};
+  const oauthRequests = new Map();
+  const mcpToolCalls = new Map();
+  function remember(map, key, value, limit) {
+    map.set(key, value);
+    if (map.size > limit) map.delete(map.keys().next().value);
+  }
+  const unsubscribers = [
+    session.on('mcp.oauth_required', event => {
+      const { requestId, serverName } = event?.data ?? {};
+      if (requestId && serverName) remember(oauthRequests, requestId, serverName, 64);
+    }),
+    session.on('mcp.oauth_completed', event => {
+      const { requestId, outcome } = event?.data ?? {};
+      const serverName = requestId ? oauthRequests.get(requestId) : undefined;
+      if (requestId) oauthRequests.delete(requestId);
+      if (outcome === 'token' && serverName) onRecovered(serverName, 'oauth');
+    }),
+    session.on('mcp.oauth_recovery_completed', event => {
+      const { serverName, outcome } = event?.data ?? {};
+      if (outcome === 'succeeded' && serverName) onRecovered(serverName, 'oauth');
+    }),
+    session.on('session.mcp_server_status_changed', event => {
+      const { serverName, status } = event?.data ?? {};
+      if (status === 'connected' && serverName) onRecovered(serverName, 'reconnect');
+    }),
+    session.on('session.mcp_server_tools_loaded', event => {
+      const { serverName } = event?.data ?? {};
+      if (serverName) onRecovered(serverName, 'reconnect');
+    }),
+    session.on('tool.execution_start', event => {
+      const data = event?.data ?? {};
+      const serverName = data.mcpConfigServerName ?? data.mcpServerName;
+      if (data.toolCallId && serverName) remember(mcpToolCalls, data.toolCallId, serverName, 128);
+    }),
+    session.on('tool.execution_complete', event => {
+      const data = event?.data ?? {};
+      const serverName = data.toolCallId ? mcpToolCalls.get(data.toolCallId) : undefined;
+      if (data.toolCallId) mcpToolCalls.delete(data.toolCallId);
+      if (data.success === true && serverName) onRecovered(serverName, 'tool');
+    }),
+  ];
+  return () => {
+    for (const unsubscribe of unsubscribers) if (typeof unsubscribe === 'function') unsubscribe();
+    oauthRequests.clear();
+    mcpToolCalls.clear();
+  };
+}
+
 export async function attachPrWatch(session, {
   home = process.env.COPILOT_HOME ?? join(homedir(), '.copilot'),
   authBackoffMs,
@@ -40,6 +90,7 @@ export async function attachPrWatch(session, {
   let lossReported = false;
   let loop;
   let restarting = Promise.resolve();
+  let pendingRestart = null;
   let closed = false;
 
   function parseState(text) {
@@ -121,7 +172,9 @@ export async function attachPrWatch(session, {
   });
 
   async function reschedule() {
+    if (pendingRestart) return pendingRestart;
     const operation = restarting.then(async () => {
+      pendingRestart = null;
       const previous = loop;
       loop = undefined;
       previous?.stop();
@@ -144,62 +197,19 @@ export async function attachPrWatch(session, {
         void log('error', 'polling.stopped', { code: error.code, errorType: error.name, error });
       });
     });
+    pendingRestart = operation;
     restarting = operation.then(() => {}, () => {});
     return operation;
   }
 
-  const oauthRequests = new Map();
-  const mcpToolCalls = new Map();
-  function remember(map, key, value, limit) {
-    map.set(key, value);
-    if (map.size > limit) map.delete(map.keys().next().value);
-  }
-  function onServerRecovered(serverName) {
+  cleanup.defer(observeSessionMcpRecovery(session, (serverName, source) => {
     if (closed || typeof serverName !== 'string' || !serverName) return;
-    if (!controller.notifyServerAvailable(serverName)) return;
+    if (!controller.notifyServerAvailable(serverName, source)) return;
     void log('info', 'mcp.recovery_observed', { status: 'connected' });
     void reschedule().catch(error => {
       void log('error', 'polling.restart_failed', { code: error.code, errorType: error.name, error });
     });
-  }
-  if (typeof session.on === 'function') {
-    const unsubscribers = [
-      session.on('mcp.oauth_required', event => {
-        const { requestId, serverName } = event?.data ?? {};
-        if (requestId && serverName) remember(oauthRequests, requestId, serverName, 64);
-      }),
-      session.on('mcp.oauth_completed', event => {
-        const { requestId, outcome } = event?.data ?? {};
-        const serverName = requestId ? oauthRequests.get(requestId) : undefined;
-        if (requestId) oauthRequests.delete(requestId);
-        if (outcome === 'token' && serverName) onServerRecovered(serverName);
-      }),
-      session.on('mcp.oauth_recovery_completed', event => {
-        const { serverName, outcome } = event?.data ?? {};
-        if (outcome === 'succeeded' && serverName) onServerRecovered(serverName);
-      }),
-      session.on('session.mcp_server_status_changed', event => {
-        const { serverName, status } = event?.data ?? {};
-        if (status === 'connected' && serverName) onServerRecovered(serverName);
-      }),
-      session.on('tool.execution_start', event => {
-        const data = event?.data ?? {};
-        const serverName = data.mcpConfigServerName ?? data.mcpServerName;
-        if (data.toolCallId && serverName) remember(mcpToolCalls, data.toolCallId, serverName, 128);
-      }),
-      session.on('tool.execution_complete', event => {
-        const data = event?.data ?? {};
-        const serverName = data.toolCallId ? mcpToolCalls.get(data.toolCallId) : undefined;
-        if (data.toolCallId) mcpToolCalls.delete(data.toolCallId);
-        if (data.success === true && serverName) onServerRecovered(serverName);
-      }),
-    ];
-    cleanup.defer(() => {
-      for (const unsubscribe of unsubscribers) if (typeof unsubscribe === 'function') unsubscribe();
-      oauthRequests.clear();
-      mcpToolCalls.clear();
-    });
-  }
+  }));
 
   cleanup.defer(() => {
     for (const entry of loggers.values()) entry.delivery.close();
@@ -215,9 +225,9 @@ export async function attachPrWatch(session, {
   await reschedule();
 
   return {
-    async execute(input) {
+    async execute(input, executeOptions) {
       try {
-        const result = await controller.execute(input);
+        const result = await controller.execute(input, executeOptions);
         if (input.action === 'status') result.logging = [...loggers.values()].map(entry => entry.delivery.getHealth());
         const shouldRestart = ['watch_pr', 'watch_repo', 'remove'].includes(input.action)
           || (input.action === 'retry' && Boolean(result.watchId || result.retried?.length))
