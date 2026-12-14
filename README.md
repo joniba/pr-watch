@@ -10,14 +10,14 @@ Requires Node.js 22+ and Copilot CLI with extensions enabled. Watching uses a co
 The MCP supplies authentication; PR Watch does not launch a login flow.
 
 ```powershell
-npx --yes github:joniba/pr-watch#feat/ado-pr-watch --update
+npx --yes github:joniba/pr-watch#main --update
 ```
 
 Ask Copilot to reload extensions after installing or upgrading in an existing
 session. Re-run the same command to upgrade; settings and session data are retained.
 
 ```powershell
-npx --yes github:joniba/pr-watch#feat/ado-pr-watch --doctor
+npx --yes github:joniba/pr-watch#main --doctor
 ```
 
 Doctor checks installed files and version. Use `/pr-watch status` for live
