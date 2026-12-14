@@ -11,6 +11,7 @@ import { readTextFile } from 'copilot-extension-utils/files/atomic';
 
 const source = dirname(fileURLToPath(import.meta.url));
 const { name, version } = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'));
+const reloader = dirname(fileURLToPath(import.meta.resolve('copilot-extension-reloader')));
 const utils = dirname(dirname(dirname(fileURLToPath(import.meta.resolve('copilot-extension-utils/files/atomic')))));
 const jsonc = dirname(dirname(dirname(createRequire(join(utils, 'package.json')).resolve('jsonc-parser'))));
 
@@ -27,6 +28,8 @@ async function tree(directory, accept) {
 async function manifest(root) {
   const sources = [
     ...(await tree(join(source, 'src'), file => file.endsWith('.mjs'))).map(path => [relative(join(source, 'src'), path), path]),
+    [join('node_modules', 'copilot-extension-reloader', 'package.json'), join(reloader, 'package.json')],
+    [join('node_modules', 'copilot-extension-reloader', 'index.mjs'), join(reloader, 'index.mjs')],
     [join('node_modules', 'copilot-extension-utils', 'package.json'), join(utils, 'package.json')],
     ...(await tree(join(utils, 'src'), () => true)).map(path => [join('node_modules', 'copilot-extension-utils', relative(utils, path)), path]),
     [join('node_modules', 'jsonc-parser', 'package.json'), join(jsonc, 'package.json')],

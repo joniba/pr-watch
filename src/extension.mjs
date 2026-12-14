@@ -1,10 +1,12 @@
+import { fileURLToPath } from 'node:url';
 import { joinSession } from '@microsoft/copilot-sdk/extension';
 import { nativeTool, slashCommand } from './commands.mjs';
 import { attachPrWatch } from './runtime.mjs';
 
+const versionFile = fileURLToPath(new URL('./installed.json', import.meta.url));
 let session;
 const connected = Promise.withResolvers();
-const ready = connected.promise.then(value => attachPrWatch(value));
+const ready = connected.promise.then(value => attachPrWatch(value, { versionFile }));
 const execute = async (input, options) => {
   const runtime = await ready;
   if (options?.sessionId !== undefined && options.sessionId !== session.sessionId) {

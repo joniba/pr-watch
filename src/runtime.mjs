@@ -13,9 +13,11 @@ import { createCleanupScope } from 'copilot-extension-utils/lifecycle/cleanup';
 import { startPollingLoop } from 'copilot-extension-utils/lifecycle/polling';
 import { createSessionMcpClient } from 'copilot-extension-utils/mcp/session';
 import { createSessionNotifier } from 'copilot-extension-utils/notifications/session';
+import { startReloadMonitor } from 'copilot-extension-reloader';
 import { initialState, validateState, createController } from './controller.mjs';
 import { defaults, validateSettings } from './settings.mjs';
 import { adoWriteTools, extractWriteTarget, isAuthenticationError, parseOwnWriteReceipts } from './ado.mjs';
+import { extensionVersion } from './version.mjs';
 
 function rememberBounded(map, key, value, limit) {
   map.set(key, value);
@@ -130,6 +132,9 @@ export async function attachPrWatch(session, {
   home = process.env.COPILOT_HOME ?? join(homedir(), '.copilot'),
   authBackoffMs,
   warningGraceMs,
+  versionFile,
+  loadedVersion = extensionVersion,
+  reloadPollIntervalMs,
 } = {}) {
   const root = join(home, 'pr-watch');
   const directory = join(root, 'sessions', session.sessionId);
@@ -148,6 +153,7 @@ export async function attachPrWatch(session, {
   let baseSettings = defaults;
   let lossReported = false;
   let loop;
+  let reloadMonitor;
   let restarting = Promise.resolve();
   let pendingRestart = null;
   let closed = false;
@@ -290,12 +296,41 @@ export async function attachPrWatch(session, {
   cleanup.defer(() => notifier.dispose());
   cleanup.defer(async () => {
     closed = true;
+    await Promise.allSettled([reloadMonitor?.dispose()]);
     loop?.stop();
     await restarting;
     loop?.stop();
     await loop?.done;
   });
-  await reschedule();
+  try {
+    await reschedule();
+    if (versionFile && !closed) {
+      const interval = reloadPollIntervalMs ?? 30_000;
+      let consecutiveErrors = 0;
+      let lastErrorAt = 0;
+      let warned = false;
+      reloadMonitor = startReloadMonitor({
+        session,
+        loadedVersion,
+        versionFile,
+        ...(reloadPollIntervalMs !== undefined ? { pollIntervalMs: reloadPollIntervalMs } : {}),
+        async onError(error) {
+          if (closed) return;
+          const at = Date.now();
+          consecutiveErrors = at - lastErrorAt <= interval * 3 ? consecutiveErrors + 1 : 1;
+          lastErrorAt = at;
+          await log('warn', 'reload.check_failed', { code: error?.code, errorType: error?.name, error });
+          if (!warned && consecutiveErrors >= 2) {
+            warned = true;
+            await report('PR Watch update check failed; inspect /pr-watch status logs for details.', 'warning');
+          }
+        },
+      });
+    }
+  } catch (error) {
+    await cleanup.close();
+    throw error;
+  }
 
   return {
     async execute(input, executeOptions) {

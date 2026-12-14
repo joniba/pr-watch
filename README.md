@@ -13,8 +13,12 @@ The MCP supplies authentication; PR Watch does not launch a login flow.
 npx --yes github:joniba/pr-watch#main --update
 ```
 
-Ask Copilot to reload extensions after installing or upgrading in an existing
-session. Re-run the same command to upgrade; settings and session data are retained.
+Running sessions on `0.1.4` or later monitor the installed version receipt via
+`copilot-extension-reloader` and automatically queue a reload request after an
+upgrade (reloading restarts all extensions in that CLI process). Sessions
+started on an earlier version need one manual reload to adopt automatic reload
+notices. Re-run the same command to upgrade; settings and session data are
+retained.
 
 ```powershell
 npx --yes github:joniba/pr-watch#main --doctor
@@ -165,7 +169,8 @@ Run `npm ci --ignore-scripts`, then `npm test` from the checkout. The installer
 deploys its runtime dependencies under the extension itself; it does not depend
 on the checkout or npm cache remaining available. Generic installation, settings,
 storage, logging, command, polling, MCP, notification, and cleanup mechanisms
-come from `copilot-extension-utils`.
+come from `copilot-extension-utils`, and version-change reload notices come from
+`copilot-extension-reloader`.
 
 The optional real-host test runs when `PR_WATCH_SDK_PATH` points to an installed
 Copilot SDK directory and `PR_WATCH_CLI_PATH` points to the Copilot executable.

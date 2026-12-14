@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -344,4 +344,38 @@ test('observeSessionMcpWrites isolates write tracking from other MCP servers, sk
     arguments: { orgName: 'example-org', action: 'vote', pullRequestId: 1, vote: 'Approved' },
   });
   assert.equal(starts.length, 1);
+});
+
+test('reload monitor queues one system notice on version change, handles receipt errors quietly, and disposes cleanly', async t => {
+  const receiptDir = await mkdtemp(join(tmpdir(), 'pr-watch-receipt-'));
+  t.after(() => rm(receiptDir, { recursive: true }));
+  const versionFile = join(receiptDir, 'installed.json');
+  await writeFile(versionFile, `${JSON.stringify({ version: '0.1.4' })}\n`);
+  const f = await fixture(t, { versionFile, loadedVersion: '0.1.4', reloadPollIntervalMs: 50 });
+
+  await sleep(140);
+  assert.equal(f.data.notices.length, 0);
+  assert.equal(f.data.timeline.length, 0);
+
+  // Version change queues exactly one system enqueue notice (deduplicated across subsequent ticks).
+  await writeFile(versionFile, `${JSON.stringify({ version: '0.1.5' })}\n`);
+  await until(() => f.data.notices.length === 1);
+  assert.equal(f.data.notices[0].source, 'system');
+  assert.equal(f.data.notices[0].mode, 'enqueue');
+  assert.match(f.data.notices[0].prompt, /extensions_reload/);
+  await sleep(140);
+  assert.equal(f.data.notices.length, 1);
+
+  // Malformed receipt logs diagnostics and emits only one deduplicated warning across persistent failures.
+  await writeFile(versionFile, '{invalid-json');
+  await until(() => f.data.timeline.length === 1);
+  assert.match(f.data.timeline[0].message, /update check failed/i);
+  await sleep(160);
+  assert.equal(f.data.timeline.length, 1);
+
+  // Closing cleanly disposes the reload monitor even while receipts are failing.
+  await f.runtime.close();
+  await writeFile(versionFile, `${JSON.stringify({ version: '0.1.6' })}\n`);
+  await sleep(140);
+  assert.equal(f.data.notices.length, 1);
 });
