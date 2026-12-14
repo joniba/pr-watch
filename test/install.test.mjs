@@ -40,7 +40,8 @@ test('installer deploys self-contained runtime imports, diagnoses drift, and pre
     await sleep(120);
     if (notices.length !== 0) throw new Error('Expected no reload notice when version matches.');
     await writeFile(receipt, JSON.stringify({ version: '9.9.9' }) + '\\n');
-    await sleep(180);
+    const deadline = Date.now() + 3_000;
+    while (notices.length === 0 && Date.now() < deadline) await sleep(25);
     if (notices.length !== 1 || notices[0].mode !== 'enqueue' || notices[0].source !== 'system') {
       throw new Error('Expected one queued reload notice after installed.json changed.');
     }
