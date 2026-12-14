@@ -40,6 +40,21 @@ test('honors event selection, vote resets, reviewer removal, and source rewrites
   assert.equal(pullRequestChanges(before, pr({ head: 'rewritten-head' }), ['commits']).events[0].after, 'rewritten-head');
 });
 
+test('ignores Azure DevOps system audit threads while still delivering human or bot comments with unknown status', () => {
+  const before = pr();
+  const next = pr({
+    reviewers: [{ id: 'reviewer-1', name: 'Reviewer 1', vote: 10 }],
+    threads: [
+      ...before.threads,
+      { id: 99, status: 'unknown', system: true, comments: [{ id: 1, author: 'Reviewer 1', content: 'Reviewer 1 voted 10', deleted: false }] },
+      { id: 100, status: 'unknown', system: true, comments: [{ id: 1, author: 'Reviewer 1', content: 'Policy status has been updated', deleted: false }] },
+      { id: 101, status: 'unknown', comments: [{ id: 1, author: 'Bot', content: 'Automated build report', deleted: false }] },
+    ],
+  });
+  const result = pullRequestChanges(before, next, defaults.events);
+  assert.deepEqual(result.events.map(event => [event.type, event.threadId ?? null]), [['review', null], ['comment', 101]]);
+});
+
 test('repo baseline ignores existing published PRs but detects drafts first published later once', () => {
   const baseline = repositoryChanges(undefined, [pr(), pr({ id: 2, isDraft: true })]);
   assert.deepEqual(baseline.events, []);

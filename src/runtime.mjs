@@ -15,20 +15,42 @@ import { createSessionMcpClient } from 'copilot-extension-utils/mcp/session';
 import { createSessionNotifier } from 'copilot-extension-utils/notifications/session';
 import { initialState, validateState, createController } from './controller.mjs';
 import { defaults, validateSettings } from './settings.mjs';
-import { isAuthenticationError } from './ado.mjs';
+import { adoWriteTools, extractWriteTarget, isAuthenticationError, parseOwnWriteReceipts } from './ado.mjs';
+
+function rememberBounded(map, key, value, limit) {
+  map.set(key, value);
+  if (map.size > limit) map.delete(map.keys().next().value);
+}
+
+function resolveMcpToolName(data, serverName) {
+  if (typeof data.mcpToolName === 'string' && data.mcpToolName) return data.mcpToolName;
+  if (typeof data.toolName === 'string' && data.toolName.startsWith(`${serverName}-`)) {
+    return data.toolName.slice(serverName.length + 1);
+  }
+  return data.toolName;
+}
+
+function parsePlainObjectArguments(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
 
 export function observeSessionMcpRecovery(session, onRecovered) {
   if (typeof session?.on !== 'function') return () => {};
   const oauthRequests = new Map();
   const mcpToolCalls = new Map();
-  function remember(map, key, value, limit) {
-    map.set(key, value);
-    if (map.size > limit) map.delete(map.keys().next().value);
-  }
   const unsubscribers = [
     session.on('mcp.oauth_required', event => {
       const { requestId, serverName } = event?.data ?? {};
-      if (requestId && serverName) remember(oauthRequests, requestId, serverName, 64);
+      if (requestId && serverName) rememberBounded(oauthRequests, requestId, serverName, 64);
     }),
     session.on('mcp.oauth_completed', event => {
       const { requestId, outcome } = event?.data ?? {};
@@ -51,7 +73,7 @@ export function observeSessionMcpRecovery(session, onRecovered) {
     session.on('tool.execution_start', event => {
       const data = event?.data ?? {};
       const serverName = data.mcpConfigServerName ?? data.mcpServerName;
-      if (data.toolCallId && serverName) remember(mcpToolCalls, data.toolCallId, serverName, 128);
+      if (data.toolCallId && serverName) rememberBounded(mcpToolCalls, data.toolCallId, serverName, 128);
     }),
     session.on('tool.execution_complete', event => {
       const data = event?.data ?? {};
@@ -64,6 +86,43 @@ export function observeSessionMcpRecovery(session, onRecovered) {
     for (const unsubscribe of unsubscribers) if (typeof unsubscribe === 'function') unsubscribe();
     oauthRequests.clear();
     mcpToolCalls.clear();
+  };
+}
+
+export function observeSessionMcpWrites(session, { toolNames, onWriteStart, onWriteComplete }) {
+  if (typeof session?.on !== 'function' || !Array.isArray(toolNames) || toolNames.length === 0) return () => {};
+  const allowed = new Set(toolNames);
+  const writeCalls = new Map();
+  const unsubscribers = [
+    session.on('tool.execution_start', event => {
+      const data = event?.data ?? {};
+      const serverName = data.mcpConfigServerName ?? data.mcpServerName;
+      if (!data.toolCallId || !serverName) return;
+      const toolName = resolveMcpToolName(data, serverName);
+      if (!allowed.has(toolName)) return;
+      const args = parsePlainObjectArguments(data.arguments);
+      if (!args) return;
+      rememberBounded(writeCalls, data.toolCallId, { serverName, toolName, args }, 128);
+      onWriteStart?.({ serverName, toolCallId: data.toolCallId, toolName, args });
+    }),
+    session.on('tool.execution_complete', event => {
+      const data = event?.data ?? {};
+      const call = data.toolCallId ? writeCalls.get(data.toolCallId) : undefined;
+      if (data.toolCallId) writeCalls.delete(data.toolCallId);
+      if (!call) return;
+      onWriteComplete?.({
+        serverName: call.serverName,
+        toolCallId: data.toolCallId,
+        toolName: call.toolName,
+        args: call.args,
+        success: data.success === true,
+        result: data.result,
+      });
+    }),
+  ];
+  return () => {
+    for (const unsubscribe of unsubscribers) if (typeof unsubscribe === 'function') unsubscribe();
+    writeCalls.clear();
   };
 }
 
@@ -152,7 +211,7 @@ export async function attachPrWatch(session, {
         signature, delivery,
         logger: createLogger({
           debug: settings.logLevel === 'debug',
-          fields: ['status', 'reason', 'retryAt', 'code', 'errorType', 'error', 'failures', 'changes', 'watchId', 'operationId', 'durationMs', 'attempts', 'changed'],
+          fields: ['status', 'reason', 'retryAt', 'code', 'errorType', 'error', 'failures', 'changes', 'suppressed', 'watchId', 'operationId', 'durationMs', 'attempts', 'changed'],
           sinks: [record => { delivery.submit(record); }],
         }),
       };
@@ -209,6 +268,20 @@ export async function attachPrWatch(session, {
     void reschedule().catch(error => {
       void log('error', 'polling.restart_failed', { code: error.code, errorType: error.name, error });
     });
+  }));
+
+  cleanup.defer(observeSessionMcpWrites(session, {
+    toolNames: adoWriteTools,
+    onWriteStart({ serverName, toolCallId, toolName, args }) {
+      if (closed) return;
+      const target = extractWriteTarget(toolName, args);
+      if (target) controller.recordWriteStart(serverName, toolCallId, target);
+    },
+    onWriteComplete({ serverName, toolCallId, toolName, args, success, result }) {
+      if (closed) return;
+      const receipts = success ? parseOwnWriteReceipts(toolName, args, result) : [];
+      controller.recordWriteComplete(serverName, toolCallId, receipts);
+    },
   }));
 
   cleanup.defer(() => {

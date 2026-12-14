@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSessionMcpClient } from 'copilot-extension-utils/mcp/session';
-import { isAuthenticationError } from '../src/ado.mjs';
+import { isAuthenticationError, parseOwnWriteReceipts } from '../src/ado.mjs';
 import { createController, initialState } from '../src/controller.mjs';
 import { nativeTool } from '../src/commands.mjs';
 
@@ -41,7 +41,8 @@ function harness({ realMcp = false, authBackoffMs = [60_000, 300_000, 900_000, 3
           if (context.failure) throw context.failure;
           if (context.authError) return { isError: true, content: [{ type: 'text', text: context.authError }] };
           const value = toolName === 'repo_pull_request_thread' ? context.threads
-            : { ...context.snapshot, pullRequestId: args.pullRequestId ?? context.snapshot.pullRequestId };
+            : args.action === 'list' ? [context.snapshot]
+              : { ...context.snapshot, pullRequestId: args.pullRequestId ?? context.snapshot.pullRequestId };
           return { content: [{ type: 'text', text: JSON.stringify(value) }] };
         },
       },
@@ -395,4 +396,122 @@ test('recovery wakes burst-safely, ignores retrying watches, gates multi-org too
   throwOnCheck = false;
   await controller.poll();
   assert.equal((await controller.execute({ action: 'status' })).watches[0].status, 'retrying');
+});
+
+test('suppresses owning-session PR writes while preserving concurrent external changes, manual browser actions, and repo-watch isolation', async () => {
+  const h = harness({ realMcp: true });
+  const repoUrl = 'https://dev.azure.com/example-org/sample-project/_git/sample-repo';
+  await h.controller.execute({ action: 'watch_pr', url });
+  await h.controller.execute({ action: 'watch_repo', url: repoUrl });
+  await h.controller.poll();
+  assert.equal(h.notices.length, 0);
+
+  // Owning session starts a write right as the 5-minute poll arrives: poll defers ONLY the PR watch (not repo watch).
+  const commentArgs = { orgName: 'example-org', project: 'sample-project', repositoryId: 'sample-repo', pullRequestId: 1, action: 'create', content: 'Looks good.', status: 'Closed' };
+  const voteArgs = { orgName: 'example-org', project: 'sample-project', repositoryId: 'sample-repo', pullRequestId: 1, action: 'vote', vote: 'Approved' };
+  h.advance(300_000);
+  h.controller.recordWriteStart('ado-remote', 'call-comment', { org: 'example-org', project: 'sample-project', repository: 'sample-repo', pullRequestId: 1, watchKind: 'pr' });
+
+  // While the write is in flight, poll defers ONLY the PR watch without committing an un-filtered echo.
+  h.context.threads = [{
+    id: 50, status: 'Closed',
+    comments: [{ id: 1, author: { displayName: 'Reviewer 1' }, content: 'Looks good.', publishedDate: '2026-01-01T00:00:00Z' }],
+  }];
+  const deferred = await h.controller.poll();
+  assert.equal(deferred.delayMs, 2_000);
+  assert.equal(h.notices.length, 0);
+
+  // Write completes with exact receipt; also cast vote (with ADO Unknown-status system thread).
+  h.controller.recordWriteComplete('ado-remote', 'call-comment', parseOwnWriteReceipts('repo_pull_request_thread_write', commentArgs, {
+    content: JSON.stringify({ id: 50, status: 'Closed', comments: [{ id: 1, content: 'Looks good.' }] }),
+  }));
+  h.controller.recordWriteComplete('ado-remote', 'call-vote', parseOwnWriteReceipts('repo_pull_request_write', voteArgs, {
+    content: "Successfully cast vote 'Approved' on PR #1.",
+  }));
+  h.context.snapshot.reviewers = [{ id: 'rev-1', displayName: 'Reviewer 1', vote: 10 }];
+  h.context.threads.push({
+    id: 51, status: 'Unknown', properties: { CodeReviewThreadType: 'VoteUpdate' },
+    comments: [{ id: 1, author: { displayName: 'Reviewer 1' }, content: 'Reviewer 1 voted 10', publishedDate: '2026-01-01T00:00:01Z' }],
+  });
+
+  h.advance(2_000);
+  await h.controller.poll();
+  assert.equal(h.notices.length, 0);
+  assert.equal((await h.controller.execute({ action: 'events' })).events.length, 0);
+
+  // Concurrent external change in the same poll as an own write is still delivered.
+  const statusArgs = { orgName: 'example-org', project: 'sample-project', repositoryId: 'sample-repo', pullRequestId: 1, action: 'update_status', threadId: 50, status: 'Fixed' };
+  h.controller.recordWriteComplete('ado-remote', 'call-status', parseOwnWriteReceipts('repo_pull_request_thread_write', statusArgs, {
+    content: JSON.stringify({ id: 50, status: 'Fixed' }),
+  }));
+  h.context.threads[0].status = 'Fixed';
+  h.context.snapshot.lastMergeSourceCommit.commitId = 'author-commit';
+  h.advance(300_000);
+  await h.controller.poll();
+  assert.equal(h.notices.length, 1);
+  const batch = (await h.controller.execute({ action: 'events' })).events[0];
+  assert.deepEqual(batch.changes.map(change => change.type), ['commits']);
+
+  // Manual browser edit by the exact same user (no receipt) is still detected and delivered.
+  h.context.snapshot.reviewers = [{ id: 'rev-1', displayName: 'Reviewer 1', vote: -5 }];
+  h.advance(300_000);
+  await h.controller.poll();
+  assert.equal(h.notices.length, 2);
+  const manual = (await h.controller.execute({ action: 'events' })).events[0];
+  assert.equal(manual.changes[0].type, 'review');
+  assert.equal(manual.changes[0].after, 'waiting for author');
+
+  // Unconsumed unpinned vote receipt (no-op write) expires after 1 poll so it cannot swallow a later manual change.
+  h.controller.recordWriteComplete('ado-remote', 'call-noop', parseOwnWriteReceipts('repo_pull_request_write', {
+    ...voteArgs, vote: 'WaitingForAuthor',
+  }, { content: 'ok' }));
+  h.advance(300_000);
+  await h.controller.poll();
+  h.context.snapshot.reviewers = [{ id: 'rev-1', displayName: 'Reviewer 1', vote: 0 }];
+  h.advance(300_000);
+  await h.controller.poll();
+  h.context.snapshot.reviewers = [{ id: 'rev-1', displayName: 'Reviewer 1', vote: -5 }];
+  h.advance(300_000);
+  await h.controller.poll();
+  const afterExpiry = (await h.controller.execute({ action: 'events' })).events;
+  assert.ok(afterExpiry.some(item => item.changes.some(change => change.type === 'review' && change.after === 'waiting for author')));
+});
+
+test('preserves own-write receipts across failed state commits and long poll intervals (>15m)', async () => {
+  const h = harness({ realMcp: true });
+  let failNextUpdate = false;
+  const originalUpdate = h.state.update;
+  h.dependencies.state = {
+    read: h.state.read,
+    async update(fn) {
+      if (failNextUpdate) {
+        failNextUpdate = false;
+        throw new Error('Transient disk lock failure');
+      }
+      return originalUpdate(fn);
+    },
+  };
+  const controller = createController(h.dependencies);
+  await controller.execute({ action: 'watch_pr', url, overrides: { pollIntervalMs: 3_600_000 } });
+  await controller.poll();
+
+  // Write happens, 45 minutes pass (>15m), first state.update fails, then retry succeeds and STILL suppresses the echo.
+  const commentArgs = { orgName: 'example-org', project: 'sample-project', repositoryId: 'sample-repo', pullRequestId: 1, action: 'create', content: 'Long-interval comment', status: 'Closed' };
+  controller.recordWriteComplete('ado-remote', 'call-long', parseOwnWriteReceipts('repo_pull_request_thread_write', commentArgs, {
+    content: JSON.stringify({ id: 90, status: 'Closed', comments: [{ id: 1, content: 'Long-interval comment' }] }),
+  }));
+  h.context.threads = [{
+    id: 90, status: 'Closed',
+    comments: [{ id: 1, author: { displayName: 'Reviewer 1' }, content: 'Long-interval comment', publishedDate: '2026-01-01T00:00:00Z' }],
+  }];
+  h.advance(3_600_000);
+  failNextUpdate = true;
+  await controller.poll();
+  assert.equal((await controller.execute({ action: 'status' })).watches[0].status, 'retrying');
+
+  h.advance(15_000);
+  await controller.poll();
+  assert.equal((await controller.execute({ action: 'status' })).watches[0].status, 'active');
+  assert.equal(h.notices.length, 0);
+  assert.equal((await controller.execute({ action: 'events' })).events.length, 0);
 });

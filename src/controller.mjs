@@ -1,11 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { resolveScopedSettings } from 'copilot-extension-utils/settings/scope';
-import { adoTools, authPausedMessage, createAdoReader, isAuthenticationError, parseTarget, unavailableMessage } from './ado.mjs';
+import {
+  adoTools, authPausedMessage, createAdoReader,
+  isAuthenticationError, parseTarget, unavailableMessage,
+} from './ado.mjs';
 import { defaults, validateSettings } from './settings.mjs';
 import { detectChanges } from './events.mjs';
+import { createOwnWriteTracker } from './receipts.mjs';
 
 const DEFAULT_WARNING_GRACE_MS = 120_000;
 const MAX_TIMER_MS = 2_147_483_647;
+const IN_FLIGHT_DEFER_MS = 2_000;
 
 export function initialState() {
   return { schemaVersion: 1, settings: {}, watches: [], events: [] };
@@ -40,7 +45,16 @@ export function createController({
   const health = new Map();
   const clients = new Map();
   const serverNotices = new Map();
+  const writes = createOwnWriteTracker({ now });
   let configurationRevision = 0;
+
+  function deferForInFlightWrite(watch, settings) {
+    health.set(watch.id, {
+      ...(health.get(watch.id) ?? { status: 'starting' }),
+      nextPoll: now() + IN_FLIGHT_DEFER_MS,
+      server: settings.mcpServer,
+    });
+  }
 
   function settingsFor(watch, data, global) {
     return resolveScopedSettings({
@@ -176,6 +190,11 @@ export function createController({
       signal?.throwIfAborted();
       if ((health.get(watch.id)?.nextPoll ?? 0) > now()) continue;
       const settings = settingsFor(watch, data, global);
+      writes.setWatchTtl(watch.id, settings.pollIntervalMs);
+      if (writes.hasInFlightWrite(settings.mcpServer, watch)) {
+        deferForInFlightWrite(watch, settings);
+        continue;
+      }
       const client = clientFor(settings);
       const revision = configurationRevision;
       try {
@@ -185,31 +204,45 @@ export function createController({
           await recordUnavailable(watch, settings, available);
           continue;
         }
+        const pollStartedAt = now();
         const reader = createAdoReader(client.callTool);
         const snapshot = await reader[watch.kind === 'repo' ? 'repository' : 'pullRequest'](watch.target, settings, signal);
         signal?.throwIfAborted();
+        if (writes.hasInFlightWrite(settings.mcpServer, watch)) {
+          deferForInFlightWrite(watch, settings);
+          continue;
+        }
         const changes = detectChanges(watch, snapshot, settings);
+        const filtered = writes.prepareFilter(watch, settings.mcpServer, changes.events, {
+          pollIntervalMs: settings.pollIntervalMs,
+          isBaseline: !watch.checkpoint,
+          pollStartedAt,
+        });
         const timestamp = new Date(now()).toISOString();
         const changed = JSON.stringify(changes.checkpoint) !== JSON.stringify(watch.checkpoint);
+        let committed = !changed;
         if (changed) {
           await state.update(current => {
+            committed = false;
             signal?.throwIfAborted();
             const saved = current.watches.find(item => item.id === watch.id);
             if (!saved || saved.revision !== watch.revision || configurationRevision !== revision) return current;
             saved.checkpoint = changes.checkpoint;
             saved.lastSuccess = timestamp;
-            if (changes.events.length > 0) current.events.push({
+            if (filtered.events.length > 0) current.events.push({
               id: newId(), watchId: watch.id, kind: watch.kind, url: watch.target.url,
-              observedAt: timestamp, changes: changes.events,
+              observedAt: timestamp, changes: filtered.events,
               message: settings[watch.kind === 'repo' ? 'repoMessage' : 'prMessage'],
               delivery: 'pending', read: false,
             });
             const read = current.events.filter(entry => entry.read);
             const keep = new Set(read.slice(-settings.historyLimit).map(entry => entry.id));
             current.events = current.events.filter(entry => !entry.read || keep.has(entry.id));
+            committed = true;
             return current;
           });
         }
+        if (committed) filtered.commit();
         signal?.throwIfAborted();
         await sendPending(watch, signal, settings);
         health.set(watch.id, {
@@ -217,7 +250,7 @@ export function createController({
           nextPoll: now() + settings.pollIntervalMs, server: settings.mcpServer,
         });
         await reportServerHealthy(settings.mcpServer);
-        await log('debug', 'watch.polled', { changes: changes.events.length, watchId: watch.id }, settings);
+        await log('debug', 'watch.polled', { changes: filtered.events.length, suppressed: filtered.suppressed, watchId: watch.id }, settings);
       } catch (error) {
         if (signal?.aborted) throw error;
         let available = null;
@@ -334,6 +367,7 @@ export function createController({
         return current;
       });
       const settings = settingsFor(watch, data, await userSettings.read());
+      writes.setWatchTtl(watch.id, settings.pollIntervalMs);
       const availability = await clientFor(settings).checkAvailability();
       if (availability.status === 'ready') {
         health.set(watch.id, { status: 'starting', reason: undefined, nextPoll: 0, server: settings.mcpServer });
@@ -364,11 +398,13 @@ export function createController({
       });
       const removedHealth = health.get(watchId);
       health.delete(watchId);
+      writes.removeWatch(watchId);
       if (removedHealth?.server) {
         const remainingForServer = [...health.values()].some(entry => entry.server === removedHealth.server);
         if (!remainingForServer) {
           serverNotices.delete(removedHealth.server);
           clients.delete(removedHealth.server);
+          writes.clearServer(removedHealth.server);
         } else if (!hasRetryingWatch(removedHealth.server)) {
           const notice = serverNotices.get(removedHealth.server);
           if (notice) notice.pollErrorAnnounced = false;
@@ -444,6 +480,11 @@ export function createController({
       const watch = scope === 'watch' ? data.watches.find(item => item.id === input.watchId) : undefined;
       if (scope === 'watch' && !watch) throw watchNotFound(input.watchId);
       const global = await userSettings.read();
+      if (Object.keys(set).length || unset.length) {
+        for (const item of data.watches) {
+          writes.setWatchTtl(item.id, settingsFor(item, data, global).pollIntervalMs);
+        }
+      }
       return {
         scope,
         effective: scope === 'user' ? resolveScopedSettings({ defaults, global }).value : settingsFor(watch, data, global),
@@ -453,5 +494,9 @@ export function createController({
     throw new TypeError('Unknown PR Watch action.');
   }
 
-  return { execute, poll, notifyServerAvailable };
+  return {
+    execute, poll, notifyServerAvailable,
+    recordWriteStart: writes.recordWriteStart,
+    recordWriteComplete: writes.recordWriteComplete,
+  };
 }

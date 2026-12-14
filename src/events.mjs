@@ -1,4 +1,10 @@
-const votes = new Map([[10, 'approved'], [5, 'approved with suggestions'], [0, 'no vote'], [-5, 'waiting for author'], [-10, 'rejected']]);
+export const VOTE_LABELS = new Map([
+  [10, 'approved'],
+  [5, 'approved with suggestions'],
+  [0, 'no vote'],
+  [-5, 'waiting for author'],
+  [-10, 'rejected'],
+]);
 
 export function repositoryChanges(previous, current) {
   const published = new Set(previous?.publishedIds ?? []);
@@ -32,8 +38,8 @@ export function pullRequestChanges(previous, current, enabled) {
       if (!before || before.vote !== reviewer.vote) {
         events.push({
           type: 'review', reviewer: reviewer.name, reviewerId: reviewer.id,
-          before: before ? (votes.get(before.vote) ?? String(before.vote)) : 'not a reviewer',
-          after: votes.get(reviewer.vote) ?? String(reviewer.vote),
+          before: before ? (VOTE_LABELS.get(before.vote) ?? String(before.vote)) : 'not a reviewer',
+          after: VOTE_LABELS.get(reviewer.vote) ?? String(reviewer.vote),
         });
       }
       old.delete(reviewer.id);
@@ -44,6 +50,7 @@ export function pullRequestChanges(previous, current, enabled) {
   }
   const oldThreads = new Map(previous.threads.map(thread => [thread.id, thread]));
   for (const thread of current.threads) {
+    if (thread.system) continue;
     const old = oldThreads.get(thread.id);
     if (enabled.includes('reviews') && old && old.status !== thread.status) {
       events.push({ type: 'thread', threadId: thread.id, before: old.status, after: thread.status });

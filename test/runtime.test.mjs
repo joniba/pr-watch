@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
-import { attachPrWatch, observeSessionMcpRecovery } from '../src/runtime.mjs';
+import { attachPrWatch, observeSessionMcpRecovery, observeSessionMcpWrites } from '../src/runtime.mjs';
 
 const url = 'https://dev.azure.com/example-org/sample-project/_git/sample-repo/pullrequest/1';
 
@@ -24,6 +24,7 @@ async function fixture(t, runtimeOptions = {}) {
     connected: true, calls: 0, authFailure: false, failures: 0,
     pr: { pullRequestId: 1, title: 'External PR', status: 'Active', isDraft: false, reviewers: [], lastMergeSourceCommit: { commitId: 'old-head' } },
     repository: [{ pullRequestId: 1, title: 'Existing PR', status: 'Active', isDraft: false }],
+    threads: [],
     notices: [], timeline: [],
   };
   const session = {
@@ -47,7 +48,7 @@ async function fixture(t, runtimeOptions = {}) {
         data.calls++;
         if (data.failures-- > 0) throw Object.assign(new Error('Temporary network error'), { code: 'ETIMEDOUT' });
         if (data.authFailure) return { isError: true, content: [{ type: 'text', text: 'Authentication failed: your access token has expired; token=synthetic-fixture-value' }] };
-        const value = toolName === 'repo_pull_request_thread' ? []
+        const value = toolName === 'repo_pull_request_thread' ? data.threads
           : args.action === 'list' ? data.repository : { ...data.pr, pullRequestId: args.pullRequestId ?? data.pr.pullRequestId };
         return { content: [{ type: 'text', text: JSON.stringify(value) }] };
       },
@@ -245,4 +246,102 @@ test('observeSessionMcpRecovery handles all recovery events, ignores non-success
   dispose();
   session.emit('session.mcp_server_tools_loaded', { serverName: 'ado-remote', toolCount: 2 });
   assert.equal(recovered.length, 6);
+});
+
+test('runtime suppresses owning-session comment and vote self-echoes but delivers subsequent external updates', async t => {
+  const f = await fixture(t);
+  await f.runtime.execute({ action: 'watch_pr', url });
+  await until(async () => (await f.runtime.execute({ action: 'status' })).watches[0]?.status === 'active');
+
+  // Owning session posts a comment and casts Approved via ado-remote write tools.
+  f.session.emit('tool.execution_start', {
+    toolCallId: 'w-comment', mcpConfigServerName: 'ado-remote', mcpToolName: 'repo_pull_request_thread_write',
+    arguments: { orgName: 'example-org', project: 'sample-project', repositoryId: 'sample-repo', pullRequestId: 1, action: 'create', content: 'Session comment', status: 'Closed' },
+  });
+  f.data.threads.push({
+    id: 700, status: 'Closed',
+    comments: [{ id: 1, author: { displayName: 'Reviewer 1' }, content: 'Session comment', publishedDate: '2026-01-01T00:00:00Z' }],
+  });
+  f.session.emit('tool.execution_complete', {
+    toolCallId: 'w-comment', success: true,
+    result: { content: JSON.stringify({ id: 700, status: 'Closed', comments: [{ id: 1, content: 'Session comment' }] }) },
+  });
+
+  f.session.emit('tool.execution_start', {
+    toolCallId: 'w-vote', mcpServerName: 'ado-remote', toolName: 'ado-remote-repo_pull_request_write',
+    arguments: JSON.stringify({ orgName: 'example-org', project: 'sample-project', repositoryId: 'sample-repo', pullRequestId: 1, action: 'vote', vote: 'Approved' }),
+  });
+  f.data.pr.reviewers = [{ id: 'rev-1', displayName: 'Reviewer 1', vote: 10 }];
+  f.data.threads.push({
+    id: 701, status: 'Unknown', properties: { CodeReviewThreadType: 'VoteUpdate' },
+    comments: [{ id: 1, author: { displayName: 'Reviewer 1' }, content: 'Reviewer 1 voted 10', publishedDate: '2026-01-01T00:00:01Z' }],
+  });
+  f.session.emit('tool.execution_complete', {
+    toolCallId: 'w-vote', success: true,
+    result: { content: "Successfully cast vote 'Approved' on PR #1." },
+  });
+
+  const callsAfterWrites = f.data.calls;
+  await until(() => f.data.calls >= callsAfterWrites + 2);
+  assert.equal(f.data.notices.length, 0);
+  assert.equal((await f.runtime.execute({ action: 'events' })).events.length, 0);
+
+  // Later manual comment in browser by the same author still triggers a queued notice.
+  f.data.threads[0].comments.push({
+    id: 2, author: { displayName: 'Reviewer 1' }, content: 'Manual browser reply', publishedDate: '2026-01-01T00:05:00Z',
+  });
+  await until(() => f.data.notices.length === 1);
+  const events = await f.runtime.execute({ action: 'events' });
+  assert.equal(events.events[0].changes[0].content, 'Manual browser reply');
+});
+
+test('observeSessionMcpWrites isolates write tracking from other MCP servers, skips invalid args, and unsubscribes', () => {
+  const listeners = new Map();
+  const session = {
+    on(eventType, handler) {
+      if (!listeners.has(eventType)) listeners.set(eventType, new Set());
+      listeners.get(eventType).add(handler);
+      return () => { listeners.get(eventType)?.delete(handler); };
+    },
+    emit(eventType, data) {
+      for (const handler of listeners.get(eventType) ?? []) handler({ type: eventType, data });
+    },
+  };
+  const starts = [];
+  const completes = [];
+  const dispose = observeSessionMcpWrites(session, {
+    toolNames: ['repo_pull_request_write'],
+    onWriteStart: entry => starts.push(entry),
+    onWriteComplete: entry => completes.push(entry),
+  });
+
+  // Start one ADO write, then flood 150 calls on another MCP server: must not evict the ADO write.
+  session.emit('tool.execution_start', {
+    toolCallId: 'ado-1', mcpConfigServerName: 'ado-remote', mcpToolName: 'repo_pull_request_write',
+    arguments: JSON.stringify({ orgName: 'example-org', action: 'vote', pullRequestId: 1, vote: 'Approved' }),
+  });
+  for (let i = 0; i < 150; i++) {
+    session.emit('tool.execution_start', {
+      toolCallId: `other-${i}`, mcpConfigServerName: 'other-mcp', mcpToolName: 'read_data', arguments: { id: i },
+    });
+  }
+  // Unparseable arguments must skip both onWriteStart and onWriteComplete.
+  session.emit('tool.execution_start', {
+    toolCallId: 'bad-args', mcpConfigServerName: 'ado-remote', mcpToolName: 'repo_pull_request_write',
+    arguments: '{not-json',
+  });
+  session.emit('tool.execution_complete', { toolCallId: 'bad-args', success: true, result: { content: 'ok' } });
+  session.emit('tool.execution_complete', { toolCallId: 'ado-1', success: true, result: { content: 'ok' } });
+
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].toolCallId, 'ado-1');
+  assert.equal(completes.length, 1);
+  assert.equal(completes[0].args.vote, 'Approved');
+
+  dispose();
+  session.emit('tool.execution_start', {
+    toolCallId: 'ado-2', mcpConfigServerName: 'ado-remote', mcpToolName: 'repo_pull_request_write',
+    arguments: { orgName: 'example-org', action: 'vote', pullRequestId: 1, vote: 'Approved' },
+  });
+  assert.equal(starts.length, 1);
 });

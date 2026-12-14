@@ -41,6 +41,7 @@ test('real CLI host runs native slash commands and queues a change behind existi
   const forms = [];
   const warnings = [];
   let triggerFixtureToolCall = false;
+  let triggerFixtureVoteCall = false;
   let releaseFirst;
   const firstReply = new Promise(resolve => { releaseFirst = resolve; });
   const provider = createServer(async (req, res) => {
@@ -50,13 +51,20 @@ test('real CLI host runs native slash commands and queues a change behind existi
     requests.push(request);
     if (requests.length === 1) await firstReply;
     const adoTool = triggerFixtureToolCall
-      ? request.tools?.find(tool => tool.function?.name?.includes('repo_pull_request'))?.function?.name
+      ? request.tools?.find(tool => tool.function?.name?.endsWith('repo_pull_request'))?.function?.name
+      : undefined;
+    const voteTool = triggerFixtureVoteCall
+      ? request.tools?.find(tool => tool.function?.name?.endsWith('repo_pull_request_write'))?.function?.name
       : undefined;
     const toolCall = adoTool ? [{
       id: 'fixture-call-1', type: 'function',
       function: { name: adoTool, arguments: JSON.stringify({ action: 'get', orgName: 'example-org', project: 'sample-project', repositoryId: 'sample-repo', pullRequestId: 1 }) },
+    }] : voteTool ? [{
+      id: 'fixture-vote-1', type: 'function',
+      function: { name: voteTool, arguments: JSON.stringify({ action: 'vote', orgName: 'example-org', project: 'sample-project', repositoryId: 'sample-repo', pullRequestId: 1, vote: 'Approved' }) },
     }] : undefined;
-    if (toolCall) triggerFixtureToolCall = false;
+    if (adoTool) triggerFixtureToolCall = false;
+    if (voteTool) triggerFixtureVoteCall = false;
     if (!request.stream) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
@@ -183,6 +191,17 @@ test('real CLI host runs native slash commands and queues a change behind existi
   });
   assert.ok(Number(await readFile(callsPath, 'utf8')) > callsDuringCooldown + 1);
   assert.equal(warnings.length, 0);
+
+  // Owning session votes Approved through fixture-ado: checkpoint absorbs vote + system thread without self-echo.
+  const eventsBeforeVote = JSON.parse(await readFile(statePath, 'utf8')).events.length;
+  triggerFixtureVoteCall = true;
+  await session.sendAndWait({ prompt: 'Approve PR 1 through fixture-ado.' }, 20_000);
+  assert.equal(triggerFixtureVoteCall, false, 'Expected the real host to execute the fixture-ado vote write tool.');
+  await until(async () => {
+    state = JSON.parse(await readFile(statePath, 'utf8'));
+    return state.watches[0]?.checkpoint?.reviewers?.[0]?.vote === 10;
+  });
+  assert.equal(state.events.length, eventsBeforeVote, 'Owning-session vote should not record a self-echo event.');
 
   menuResponses.push(4, 0);
   await command('');

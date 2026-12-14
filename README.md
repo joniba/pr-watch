@@ -53,7 +53,24 @@ The two modes work independently or together:
 The first successful poll establishes a baseline without replaying old activity.
 Repository publication triggers once per PR ID per watch. A repository watch does
 not automatically add individual PR watches. Polling samples current state, so
-transitions that happen entirely between polls can be missed.
+transitions that happen entirely between polls can be missed. Azure DevOps
+system audit threads (identified by Azure DevOps system thread metadata, such as
+policy updates, ref updates, and auto-generated vote notes) are ignored for
+`comments` events so they do not duplicate structured `reviews`, `commits`, and
+`lifecycle` updates, while regular user or bot comments with `Unknown` status
+are still delivered.
+
+Changes made by this session itself through the configured Azure DevOps MCP
+write tools (`repo_pull_request_thread_write` and `repo_pull_request_write`) are
+tracked with bounded in-memory receipts (retained across the watch's poll
+interval) and absorbed into the checkpoint on the next poll without queueing a
+redundant self-echo notice. External changes in the same poll — including manual
+edits you make in the Azure DevOps browser UI or from another session — are
+still delivered normally. When an unpinned vote overlaps with another reviewer
+casting the same vote in the same poll, PR Watch fails open and delivers both
+updates rather than risking a missed external review. In-memory receipts reset
+if extensions are reloaded between a write and the next poll, and do not cover
+shell-based writes (such as `git push` or `az`).
 
 Each watch queues its configured message for after the owning agent's current
 turn. PR text is retrieved separately through `pr_watch` events as external data.

@@ -3,8 +3,8 @@ import { createInterface } from 'node:readline';
 
 const [dataPath, callsPath] = process.argv.slice(2);
 let calls = 0;
-const tools = ['repo_pull_request', 'repo_pull_request_thread'].map(name => ({
-  name, description: 'Synthetic read-only PR data for the local test.',
+const tools = ['repo_pull_request', 'repo_pull_request_thread', 'repo_pull_request_write'].map(name => ({
+  name, description: 'Synthetic PR data for the local test.',
   inputSchema: { type: 'object', properties: { action: { type: 'string' } }, required: ['action'], additionalProperties: true },
 }));
 
@@ -19,6 +19,15 @@ async function handle(request) {
     await writeFile(callsPath, String(++calls));
     const data = JSON.parse(await readFile(dataPath, 'utf8'));
     if (data.authError) return { isError: true, content: [{ type: 'text', text: data.authError }] };
+    if (request.params.name === 'repo_pull_request_write' && request.params.arguments.action === 'vote') {
+      data.pr.reviewers = [{ id: 'rev-1', displayName: 'Reviewer 1', vote: 10 }];
+      data.threads.push({
+        id: 901, status: 'Unknown', properties: { CodeReviewThreadType: 'VoteUpdate' },
+        comments: [{ id: 1, author: { displayName: 'Reviewer 1' }, content: 'Reviewer 1 voted 10', publishedDate: '2026-01-01T00:00:00Z' }],
+      });
+      await writeFile(dataPath, JSON.stringify(data));
+      return { content: [{ type: 'text', text: "Successfully cast vote 'Approved' on PR #1." }] };
+    }
     const value = request.params.name === 'repo_pull_request_thread' ? data.threads
       : request.params.arguments.action === 'list' ? data.repository : data.pr;
     return { content: [{ type: 'text', text: JSON.stringify(value) }] };
